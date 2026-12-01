@@ -1,0 +1,297 @@
+{
+  "entities": {
+    "Center": {
+      "title": "Center",
+      "description": "An educational language center tenant in Cambridge Academy.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "courses": { "type": "array", "description": "List of courses offered by the center." },
+        "isActive": { "type": "boolean" },
+        "adminEmail": { "type": "string", "maxLength": 150 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "courses", "isActive", "createdBy", "createdAt", "updatedAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user role and center assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "teacher", "student"] },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isActive": { "type": "boolean" },
+        "mustChangePassword": { "type": "boolean" },
+        "linkedRecordId": { "type": "string", "maxLength": 128 },
+        "inviteCode": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "role", "centerId", "isActive", "mustChangePassword", "createdAt", "updatedAt"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Teacher profile belonging to a specific center.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "courses": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "uid", "fullName", "email", "phone", "courses", "isActive", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Study group linked to a course and a teacher within a center.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "course": { "type": "string", "enum": ["English", "Chinese", "Korean", "German", "TOEFL"] },
+        "teacherId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teacherName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "schedule": { "type": "string", "maxLength": 100 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "name", "course", "teacherId", "teacherUid", "teacherName", "schedule", "isActive", "createdAt", "updatedAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student profile enrolled in a group within a center.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "groupId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 120 },
+        "course": { "type": "string", "maxLength": 60 },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "uid", "fullName", "email", "phone", "groupId", "groupName", "course", "teacherUid", "isActive", "createdAt", "updatedAt"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Daily attendance and grade entry for a student in a group.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "attendance": { "type": "string", "enum": ["present", "absent", "late"] },
+        "grade": { "type": "number" },
+        "note": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "groupId", "teacherUid", "studentId", "studentUid", "studentName", "date", "attendance", "createdAt", "updatedAt"]
+    },
+    "WeeklyTest": {
+      "title": "WeeklyTest",
+      "description": "Weekly test metadata and questions without correct answers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "course": { "type": "string", "maxLength": 60 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 400 },
+        "durationMinutes": { "type": "number" },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "isPublished": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["draft", "published", "unpublished"] },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["draft", "published", "unpublished"] },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "questions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "course", "groupId", "title", "durationMinutes", "teacherUid", "teacherName", "isPublished", "questions", "createdAt", "updatedAt"]
+    },
+    "TestAnswerKey": {
+      "title": "TestAnswerKey",
+      "description": "Protected correct answers for a test, isolated from students until after submission.",
+      "type": "object",
+      "properties": {
+        "testId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "answers": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["testId", "centerId", "teacherUid", "answers", "createdAt", "updatedAt"]
+    },
+    "TestSubmission": {
+      "title": "TestSubmission",
+      "description": "Single-attempt student submission and grading record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "testId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "testTitle": { "type": "string", "maxLength": 160 },
+        "course": { "type": "string", "maxLength": 60 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "teacherUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "answers": { "type": "array" },
+        "autoScore": { "type": "number" },
+        "manualScore": { "type": "number" },
+        "totalScore": { "type": "number" },
+        "maxScore": { "type": "number" },
+        "percentage": { "type": "number" },
+        "timeSpentSeconds": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending_review", "graded"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "gradedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "testId", "testTitle", "course", "groupId", "studentId", "studentUid", "studentName", "teacherUid", "answers", "autoScore", "manualScore", "totalScore", "maxScore", "percentage", "status", "submittedAt"]
+    },
+    "Attendance": {
+      "title": "Attendance",
+      "description": "Single lesson attendance record per student and date ({groupId}_{studentId}_{date}).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["present", "absent", "late"] },
+        "teacherId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "groupId", "studentId", "studentUid", "studentName", "date", "status", "teacherId", "createdAt", "updatedAt"]
+    },
+    "Grade": {
+      "title": "Grade",
+      "description": "Single lesson grade record per student and date ({groupId}_{studentId}_{date}).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "groupId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "score": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 300 },
+        "teacherId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "centerId", "groupId", "studentId", "studentUid", "studentName", "date", "score", "comment", "teacherId", "createdAt", "updatedAt"]
+    },
+    "AuthInvite": {
+      "title": "AuthInvite",
+      "description": "One-time center/role link invite for pre-created Firebase Auth accounts.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "centerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "teacher", "student"] },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "targetEmail": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "linkedRecordId": { "type": "string", "maxLength": 128 },
+        "used": { "type": "boolean" },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "centerId", "centerName", "role", "fullName", "targetEmail", "used", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/centers/{centerId}": {
+      "schema": { "$ref": "#/entities/Center" },
+      "description": "Educational centers managed by super_admin."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User RBAC role and center membership documents."
+    },
+    "/auth_invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/AuthInvite" },
+      "description": "One-time invite codes linking existing Firebase Auth accounts to a center and role."
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Center-scoped teacher profiles."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/Group" },
+      "description": "Center-scoped study groups linked to courses and teachers."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Center-scoped student enrollments."
+    },
+    "/journal_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Legacy journal entries."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/Attendance" },
+      "description": "Electronic journal attendance records keyed by {groupId}_{studentId}_{date}."
+    },
+    "/grades/{gradeId}": {
+      "schema": { "$ref": "#/entities/Grade" },
+      "description": "Electronic journal grade records keyed by {groupId}_{studentId}_{date}."
+    },
+    "/tests/{testId}": {
+      "schema": { "$ref": "#/entities/WeeklyTest" },
+      "description": "Weekly tests containing questions without correct answers."
+    },
+    "/test_answer_keys/{testId}": {
+      "schema": { "$ref": "#/entities/TestAnswerKey" },
+      "description": "Protected correct answers only revealed to a student after submission."
+    },
+    "/test_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/TestSubmission" },
+      "description": "Single-attempt student test submissions and scores."
+    }
+  }
+}

@@ -1,0 +1,591 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1 / Phase 4: Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Global Primitives & Hardened Identity Helpers
+    // -------------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'barotzodachat@gmail.com';
+    }
+
+    function hasUserProfile() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return hasUserProfile() && userProfile().isActive == true;
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || (isActiveUser() && userProfile().role == 'super_admin');
+    }
+
+    function isCenterAdmin(centerId) {
+      return isActiveUser() && userProfile().role == 'admin' && userProfile().centerId == centerId;
+    }
+
+    function isCenterTeacher(centerId) {
+      return isActiveUser() && userProfile().role == 'teacher' && userProfile().centerId == centerId;
+    }
+
+    function isCenterStudent(centerId) {
+      return isActiveUser() && userProfile().role == 'student' && userProfile().centerId == centerId;
+    }
+
+    function centerExists(centerId) {
+      return isValidId(centerId) && exists(/databases/$(database)/documents/centers/$(centerId));
+    }
+
+    function isCenterActive(centerId) {
+      return centerExists(centerId) && get(/databases/$(database)/documents/centers/$(centerId)).data.isActive == true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+
+    function isValidCenter(data, centerId) {
+      return data.keys().hasAll(['id', 'name', 'courses', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'courses', 'isActive', 'adminEmail', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id == centerId
+        && isValidId(data.id)
+        && isValidString(data.name, 2, 120)
+        && data.courses is list
+        && data.courses.size() >= 1
+        && data.courses.size() <= 20
+        && data.courses[0] is string
+        && data.isActive is bool
+        && (!('adminEmail' in data) || isValidString(data.adminEmail, 0, 150))
+        && isValidString(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserAccount(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'role', 'centerId', 'isActive', 'mustChangePassword', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'phone', 'role', 'centerId', 'isActive', 'mustChangePassword', 'linkedRecordId', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isValidString(data.email, 3, 150)
+        && isValidString(data.fullName, 2, 120)
+        && (!('phone' in data) || isValidString(data.phone, 0, 40))
+        && data.role in ['super_admin', 'admin', 'teacher', 'student']
+        && isValidId(data.centerId)
+        && data.isActive is bool
+        && data.mustChangePassword is bool
+        && (!('linkedRecordId' in data) || isValidString(data.linkedRecordId, 0, 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacher(data, teacherId) {
+      return data.keys().hasAll(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id == teacherId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.fullName, 2, 120)
+        && isValidString(data.email, 3, 150)
+        && isValidString(data.phone, 0, 40)
+        && data.courses is list
+        && data.courses.size() >= 1
+        && data.courses.size() <= 10
+        && data.courses[0] is string
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGroup(data, groupId) {
+      return data.keys().hasAll(['id', 'centerId', 'name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id == groupId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.name, 2, 120)
+        && isValidString(data.course, 2, 60)
+        && isValidId(data.teacherId)
+        && isValidString(data.teacherUid, 1, 128)
+        && isValidString(data.teacherName, 2, 120)
+        && isValidString(data.schedule, 0, 100)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data, studentId) {
+      return data.keys().hasAll(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id == studentId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.fullName, 2, 120)
+        && isValidString(data.email, 3, 150)
+        && isValidString(data.phone, 0, 40)
+        && isValidId(data.groupId)
+        && isValidString(data.groupName, 1, 120)
+        && isValidString(data.course, 1, 60)
+        && isValidString(data.teacherUid, 1, 128)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, entryId) {
+      return data.keys().hasAll(['id', 'centerId', 'groupId', 'teacherUid', 'studentId', 'studentUid', 'studentName', 'date', 'attendance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'teacherUid', 'studentId', 'studentUid', 'studentName', 'date', 'attendance', 'grade', 'note', 'createdAt', 'updatedAt'])
+        && data.id == entryId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidId(data.groupId)
+        && isValidString(data.teacherUid, 1, 128)
+        && isValidId(data.studentId)
+        && isValidString(data.studentUid, 1, 128)
+        && isValidString(data.studentName, 1, 120)
+        && isValidString(data.date, 10, 10)
+        && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.attendance in ['present', 'absent', 'late']
+        && (!('grade' in data) || data.grade == null || (data.grade is number && data.grade >= 0 && data.grade <= 100))
+        && (!('note' in data) || isValidString(data.note, 0, 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWeeklyTest(data, testId) {
+      return data.keys().hasAll(['id', 'centerId', 'course', 'groupId', 'title', 'durationMinutes', 'teacherUid', 'teacherName', 'isPublished', 'questions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'course', 'groupId', 'title', 'description', 'durationMinutes', 'teacherUid', 'teacherName', 'isPublished', 'questions', 'createdAt', 'updatedAt'])
+        && data.id == testId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.course, 1, 60)
+        && isValidString(data.groupId, 1, 128)
+        && isValidString(data.title, 2, 160)
+        && (!('description' in data) || isValidString(data.description, 0, 400))
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 180
+        && isValidString(data.teacherUid, 1, 128)
+        && isValidString(data.teacherName, 1, 120)
+        && data.isPublished is bool
+        && data.questions is list
+        && data.questions.size() >= 1
+        && data.questions.size() <= 30
+        && data.questions[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTestAnswerKey(data, testId) {
+      return data.keys().hasAll(['testId', 'centerId', 'teacherUid', 'answers', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['testId', 'centerId', 'teacherUid', 'answers', 'createdAt', 'updatedAt'])
+        && data.testId == testId
+        && isValidId(data.testId)
+        && isValidId(data.centerId)
+        && isValidString(data.teacherUid, 1, 128)
+        && data.answers is list
+        && data.answers.size() >= 1
+        && data.answers.size() <= 30
+        && data.answers[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTestSubmission(data, submissionId) {
+      return data.keys().hasAll(['id', 'centerId', 'testId', 'testTitle', 'course', 'groupId', 'studentId', 'studentUid', 'studentName', 'teacherUid', 'answers', 'autoScore', 'manualScore', 'totalScore', 'maxScore', 'percentage', 'status', 'submittedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'testId', 'testTitle', 'course', 'groupId', 'studentId', 'studentUid', 'studentName', 'teacherUid', 'answers', 'autoScore', 'manualScore', 'totalScore', 'maxScore', 'percentage', 'status', 'submittedAt', 'gradedAt'])
+        && data.id == submissionId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidId(data.testId)
+        && isValidString(data.testTitle, 1, 160)
+        && isValidString(data.course, 1, 60)
+        && isValidId(data.groupId)
+        && isValidId(data.studentId)
+        && isValidString(data.studentUid, 1, 128)
+        && isValidString(data.studentName, 1, 120)
+        && isValidString(data.teacherUid, 1, 128)
+        && data.answers is list
+        && data.answers.size() >= 1
+        && data.answers.size() <= 30
+        && data.answers[0] is map
+        && data.autoScore is number && data.autoScore >= 0
+        && data.manualScore is number && data.manualScore >= 0
+        && data.totalScore is number && data.totalScore >= 0
+        && data.maxScore is number && data.maxScore >= 1
+        && data.percentage is number && data.percentage >= 0 && data.percentage <= 100
+        && data.status in ['pending_review', 'graded']
+        && data.submittedAt is timestamp
+        && (!('gradedAt' in data) || data.gradedAt is timestamp);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // Connection test doc
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Centers: super_admin manages all; center members can read their own center
+    match /centers/{centerId} {
+      allow get: if isValidId(centerId) && (
+        isSuperAdmin()
+        || (isActiveUser() && userProfile().centerId == centerId)
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(centerId)
+        && isSuperAdmin()
+        && isValidCenter(incoming(), centerId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(centerId)
+        && isSuperAdmin()
+        && isValidCenter(incoming(), centerId)
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'courses', 'isActive', 'adminEmail', 'updatedAt']);
+      allow delete: if isValidId(centerId) && isSuperAdmin();
+    }
+
+    // Users: strict RBAC + PII protection
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (
+        isSuperAdmin()
+        || (isSignedIn() && request.auth.uid == uid)
+        || (isActiveUser() && userProfile().role == 'admin' && existing().centerId == userProfile().centerId)
+      );
+      allow list: if isSuperAdmin()
+        || (isActiveUser() && userProfile().role == 'admin' && existing().centerId == userProfile().centerId);
+
+      // Creation:
+      // 1. Bootstrapped super_admin can self-create their super_admin user doc
+      // 2. Super Admin can create any user (including center admins)
+      // 3. Center Admin can ONLY create 'teacher' or 'student' inside their own active center
+      allow create: if isValidId(uid)
+        && isSignedIn()
+        && isValidUserAccount(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedSuperAdmin() && uid == request.auth.uid && incoming().role == 'super_admin')
+          || (isSuperAdmin() && (incoming().centerId == 'global' || centerExists(incoming().centerId)))
+          || (
+            isCenterAdmin(incoming().centerId)
+            && isCenterActive(incoming().centerId)
+            && incoming().role in ['teacher', 'student']
+          )
+        );
+
+      // Update:
+      // 1. Super Admin can update any user
+      // 2. Self-update: user can ONLY update mustChangePassword (to false), fullName, phone, updatedAt — NEVER role, centerId, isActive
+      // 3. Center Admin can update teacher/student accounts inside their own center — NEVER elevate to admin/super_admin
+      allow update: if isValidId(uid)
+        && isSignedIn()
+        && isValidUserAccount(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            request.auth.uid == uid
+            && incoming().role == existing().role
+            && incoming().centerId == existing().centerId
+            && incoming().isActive == existing().isActive
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'fullName', 'phone', 'updatedAt'])
+          )
+          || (
+            isCenterAdmin(existing().centerId)
+            && incoming().centerId == existing().centerId
+            && existing().role in ['teacher', 'student']
+            && incoming().role in ['teacher', 'student']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'isActive', 'mustChangePassword', 'linkedRecordId', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(uid) && (
+        isSuperAdmin()
+        || (isCenterAdmin(existing().centerId) && existing().role in ['teacher', 'student'])
+      );
+    }
+
+    // Teachers: Center Admin CRUD; Teacher reads self only; Students do NOT read teacher PII
+    match /teachers/{teacherId} {
+      allow get: if isValidId(teacherId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().uid == request.auth.uid)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().uid == request.auth.uid);
+      allow create: if isValidId(teacherId)
+        && isValidTeacher(incoming(), teacherId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(incoming().centerId));
+      allow update: if isValidId(teacherId)
+        && isValidTeacher(incoming(), teacherId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(existing().centerId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'updatedAt']);
+      allow delete: if isValidId(teacherId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+
+    // Groups: Center Admin CRUD; Teacher reads only their own groups; Student can get their group
+    match /groups/{groupId} {
+      allow get: if isValidId(groupId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || isCenterStudent(existing().centerId)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid);
+      allow create: if isValidId(groupId)
+        && isValidGroup(incoming(), groupId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(incoming().centerId));
+      allow update: if isValidId(groupId)
+        && isValidGroup(incoming(), groupId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(existing().centerId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'updatedAt']);
+      allow delete: if isValidId(groupId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+
+    // Students: Center Admin CRUD; Teacher reads only students in their groups; Student reads self only
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().uid == request.auth.uid)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().uid == request.auth.uid);
+      allow create: if isValidId(studentId)
+        && isValidStudent(incoming(), studentId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(incoming().centerId));
+      allow update: if isValidId(studentId)
+        && isValidStudent(incoming(), studentId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || isCenterAdmin(existing().centerId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'updatedAt']);
+      allow delete: if isValidId(studentId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+
+    // Journal Entries: Admin reads/writes center; Teacher reads/writes own groups; Student reads self
+    match /journal_entries/{entryId} {
+      allow get: if isValidId(entryId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().studentUid == request.auth.uid)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().studentUid == request.auth.uid);
+      allow create: if isValidId(entryId)
+        && isValidJournalEntry(incoming(), entryId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(incoming().centerId)
+          || (isCenterTeacher(incoming().centerId) && incoming().teacherUid == request.auth.uid)
+        );
+      allow update: if isValidId(entryId)
+        && isValidJournalEntry(incoming(), entryId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(existing().centerId)
+          || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['attendance', 'grade', 'note', 'updatedAt']);
+      allow delete: if isValidId(entryId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+
+    // Weekly Tests (Questions ONLY, no correct answers)
+    match /tests/{testId} {
+      allow get: if isValidId(testId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().isPublished == true)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().isPublished == true);
+      allow create: if isValidId(testId)
+        && isValidWeeklyTest(incoming(), testId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(incoming().centerId)
+          || (isCenterTeacher(incoming().centerId) && incoming().teacherUid == request.auth.uid)
+        );
+      allow update: if isValidId(testId)
+        && isValidWeeklyTest(incoming(), testId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(existing().centerId)
+          || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['course', 'groupId', 'title', 'description', 'durationMinutes', 'isPublished', 'questions', 'updatedAt']);
+      allow delete: if isValidId(testId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+      );
+    }
+
+    // Protected Test Answer Keys: NEVER readable by students until after submission
+    match /test_answer_keys/{testId} {
+      allow get: if isValidId(testId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (
+          isCenterStudent(existing().centerId)
+          && exists(/databases/$(database)/documents/test_submissions/$(request.auth.uid + '_' + testId))
+        )
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid);
+      allow create: if isValidId(testId)
+        && isValidTestAnswerKey(incoming(), testId)
+        && isCenterActive(incoming().centerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(incoming().centerId)
+          || (isCenterTeacher(incoming().centerId) && incoming().teacherUid == request.auth.uid)
+        );
+      allow update: if isValidId(testId)
+        && isValidTestAnswerKey(incoming(), testId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(existing().centerId)
+          || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'updatedAt']);
+      allow delete: if isValidId(testId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+      );
+    }
+
+    // Test Submissions: One attempt only per student per test (ID = studentUid_testId)
+    match /test_submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().studentUid == request.auth.uid)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        || (isCenterStudent(existing().centerId) && existing().studentUid == request.auth.uid);
+      allow create: if isValidId(submissionId)
+        && isValidTestSubmission(incoming(), submissionId)
+        && isCenterActive(incoming().centerId)
+        && incoming().submittedAt == request.time
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(incoming().centerId)
+          || (
+            isCenterStudent(incoming().centerId)
+            && incoming().studentUid == request.auth.uid
+            && submissionId == (request.auth.uid + '_' + incoming().testId)
+            && !exists(/databases/$(database)/documents/test_submissions/$(submissionId))
+          )
+        );
+      allow update: if isValidId(submissionId)
+        && isValidTestSubmission(incoming(), submissionId)
+        && incoming().centerId == existing().centerId
+        && incoming().studentUid == existing().studentUid
+        && incoming().testId == existing().testId
+        && incoming().submittedAt == existing().submittedAt
+        && (
+          isSuperAdmin()
+          || isCenterAdmin(existing().centerId)
+          || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'manualScore', 'totalScore', 'percentage', 'status', 'gradedAt']);
+      allow delete: if isValidId(submissionId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+  }
+}
