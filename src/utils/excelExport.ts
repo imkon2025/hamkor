@@ -13,6 +13,7 @@ import {
   StudentPdfTestRow,
   TestReportExportRow,
 } from './pdfExport';
+import { getLocalDateString, toSafeDownloadFileName } from './date';
 
 export interface MonthlyReportRow {
   studentId: string;
@@ -21,12 +22,12 @@ export interface MonthlyReportRow {
   presentCount: number;
   lateCount: number;
   absentCount: number;
-  attendancePct: number;
+  attendancePct: number | null;
   averageScore: number | null;
 }
 
 function sanitizeFileName(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'export';
+  return toSafeDownloadFileName(raw, 'export');
 }
 
 export async function exportDailyJournalToExcel(params: {
@@ -104,7 +105,7 @@ export async function exportMonthlyGroupJournalToExcel(params: {
     { type: Number, value: r.presentCount },
     { type: Number, value: r.lateCount },
     { type: Number, value: r.absentCount },
-    { type: Number, value: r.attendancePct },
+    r.attendancePct !== null ? { type: Number, value: r.attendancePct } : null,
     r.averageScore !== null ? { type: Number, value: r.averageScore } : null,
   ]);
 
@@ -168,7 +169,7 @@ export async function exportStudentReportToExcel(params: {
   groupName: string;
   course: string;
   averageGrade: number | null;
-  attendancePct: number;
+  attendancePct: number | null;
   testRows: StudentPdfTestRow[];
   lessonRows: StudentPdfLessonRow[];
 }) {
@@ -188,7 +189,7 @@ export async function exportStudentReportToExcel(params: {
       { type: String, value: groupName },
       { type: String, value: course },
       averageGrade !== null ? { type: Number, value: averageGrade } : null,
-      { type: Number, value: attendancePct },
+      attendancePct !== null ? { type: Number, value: attendancePct } : null,
     ],
   ];
 
@@ -280,7 +281,7 @@ export async function exportGroupReportToExcel(params: {
     { type: String, value: course },
     { type: String, value: monthLabel },
     { type: Number, value: r.lessonsCount },
-    { type: Number, value: r.attendancePct },
+    r.attendancePct !== null ? { type: Number, value: r.attendancePct } : null,
     r.averageGrade !== null ? { type: Number, value: r.averageGrade } : null,
     { type: String, value: r.lastTestScoreLabel },
   ]);
@@ -400,7 +401,7 @@ export async function exportCourseReportToExcel(params: {
     { type: String, value: r.teacherName },
     { type: Number, value: r.studentCount },
     r.averageGrade !== null ? { type: Number, value: r.averageGrade } : null,
-    { type: Number, value: r.attendancePct },
+    r.attendancePct !== null ? { type: Number, value: r.attendancePct } : null,
     r.averageTestPct !== null ? { type: Number, value: r.averageTestPct } : null,
   ]);
 
@@ -418,3 +419,196 @@ export async function exportCourseReportToExcel(params: {
     ],
   }).toFile(`course_report_${sanitizeFileName(courseLabel)}.xlsx`);
 }
+
+export async function exportCenterFullArchiveToExcel(params: {
+  centerName: string;
+  students: Student[];
+  attendanceRecords: AttendanceRecord[];
+  gradeRecords: GradeRecord[];
+  submissions: {
+    studentName: string;
+    testTitle: string;
+    course: string;
+    totalScore: number;
+    maxScore: number;
+    percentage: number;
+    status: string;
+  }[];
+}) {
+  const { centerName, students, attendanceRecords, gradeRecords, submissions } = params;
+
+  const studentsHeader = [
+    { value: 'ID', fontWeight: 'bold' as const },
+    { value: 'Full Name', fontWeight: 'bold' as const },
+    { value: 'Email', fontWeight: 'bold' as const },
+    { value: 'Phone', fontWeight: 'bold' as const },
+    { value: 'Group', fontWeight: 'bold' as const },
+    { value: 'Course', fontWeight: 'bold' as const },
+    { value: 'Archived', fontWeight: 'bold' as const },
+  ];
+  const studentsRows: SheetData = students.map((s) => [
+    { type: String, value: s.id },
+    { type: String, value: s.fullName },
+    { type: String, value: s.email },
+    { type: String, value: s.phone || '' },
+    { type: String, value: s.groupName },
+    { type: String, value: s.course },
+    { type: String, value: s.archived ? 'Yes' : 'No' },
+  ]);
+
+  const gradesHeader = [
+    { value: 'Date', fontWeight: 'bold' as const },
+    { value: 'Student', fontWeight: 'bold' as const },
+    { value: 'Group ID', fontWeight: 'bold' as const },
+    { value: 'Score', fontWeight: 'bold' as const },
+    { value: 'Comment', fontWeight: 'bold' as const },
+  ];
+  const gradesRows: SheetData = gradeRecords.map((g) => [
+    { type: String, value: g.date },
+    { type: String, value: g.studentName },
+    { type: String, value: g.groupId },
+    { type: Number, value: g.score },
+    { type: String, value: g.comment || '' },
+  ]);
+
+  const attHeader = [
+    { value: 'Date', fontWeight: 'bold' as const },
+    { value: 'Student', fontWeight: 'bold' as const },
+    { value: 'Group ID', fontWeight: 'bold' as const },
+    { value: 'Status', fontWeight: 'bold' as const },
+  ];
+  const attRows: SheetData = attendanceRecords.map((a) => [
+    { type: String, value: a.date },
+    { type: String, value: a.studentName },
+    { type: String, value: a.groupId },
+    { type: String, value: ATTENDANCE_LABELS_TG[a.status] },
+  ]);
+
+  const subHeader = [
+    { value: 'Student', fontWeight: 'bold' as const },
+    { value: 'Test', fontWeight: 'bold' as const },
+    { value: 'Course', fontWeight: 'bold' as const },
+    { value: 'Score', fontWeight: 'bold' as const },
+    { value: 'Max Score', fontWeight: 'bold' as const },
+    { value: 'Percent (%)', fontWeight: 'bold' as const },
+    { value: 'Status', fontWeight: 'bold' as const },
+  ];
+  const subRows: SheetData = submissions.map((s) => [
+    { type: String, value: s.studentName },
+    { type: String, value: s.testTitle },
+    { type: String, value: s.course },
+    { type: Number, value: s.totalScore },
+    { type: Number, value: s.maxScore },
+    { type: Number, value: s.percentage },
+    { type: String, value: s.status },
+  ]);
+
+  const today = getLocalDateString();
+  await writeXlsxFile([
+    {
+      sheet: 'Students',
+      data: [studentsHeader, ...studentsRows],
+      columns: [
+        { width: 20 },
+        { width: 26 },
+        { width: 28 },
+        { width: 18 },
+        { width: 24 },
+        { width: 14 },
+        { width: 10 },
+      ],
+    },
+    {
+      sheet: 'Grades',
+      data: [gradesHeader, ...gradesRows],
+      columns: [
+        { width: 14 },
+        { width: 26 },
+        { width: 20 },
+        { width: 10 },
+        { width: 38 },
+      ],
+    },
+    {
+      sheet: 'Attendance',
+      data: [attHeader, ...attRows],
+      columns: [
+        { width: 14 },
+        { width: 26 },
+        { width: 20 },
+        { width: 16 },
+      ],
+    },
+    {
+      sheet: 'Test Results',
+      data: [subHeader, ...subRows],
+      columns: [
+        { width: 26 },
+        { width: 32 },
+        { width: 16 },
+        { width: 10 },
+        { width: 12 },
+        { width: 14 },
+        { width: 16 },
+      ],
+    },
+  ]).toFile(`center_archive_${sanitizeFileName(centerName)}_${today}.xlsx`);
+}
+
+export async function exportSuperAiReportToExcel(params: {
+  title: string;
+  summaryCards?: Array<{ label: string; value: string; hint?: string }>;
+  columns: string[];
+  rows: string[][];
+}): Promise<void> {
+  const { title, summaryCards = [], columns, rows } = params;
+
+  const headerRow = columns.map((col) => ({
+    value: col,
+    fontWeight: 'bold' as const,
+  }));
+
+  const dataRows: SheetData = rows.map((r) =>
+    columns.map((_, idx) => ({
+      type: String,
+      value: r[idx] ?? '',
+    }))
+  );
+
+  const sheets: Array<{
+    sheet: string;
+    data: SheetData;
+    columns: Array<{ width: number }>;
+  }> = [
+    {
+      sheet: 'Ҳисобот',
+      data: [headerRow, ...dataRows],
+      columns: columns.map((col) => ({
+        width: Math.min(42, Math.max(14, col.length + 6)),
+      })),
+    },
+  ];
+
+  if (summaryCards.length > 0) {
+    const kpiHeader = [
+      { value: 'Нишондиҳанда', fontWeight: 'bold' as const },
+      { value: 'Қимат', fontWeight: 'bold' as const },
+      { value: 'Шарҳ', fontWeight: 'bold' as const },
+    ];
+    const kpiRows: SheetData = summaryCards.map((c) => [
+      { type: String, value: c.label },
+      { type: String, value: c.value },
+      { type: String, value: c.hint || '' },
+    ]);
+    sheets.unshift({
+      sheet: 'Нишондиҳандаҳо',
+      data: [kpiHeader, ...kpiRows],
+      columns: [{ width: 30 }, { width: 20 }, { width: 38 }],
+    });
+  }
+
+  await writeXlsxFile(sheets).toFile(
+    `hamkor_super_ai_${sanitizeFileName(title)}_${getLocalDateString()}.xlsx`
+  );
+}
+

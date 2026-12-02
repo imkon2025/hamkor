@@ -32,6 +32,12 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
+    function isValidArchiveFields(data) {
+      return (!('archived' in data) || data.archived is bool)
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
+        && (!('deletedBy' in data) || isValidString(data.deletedBy, 0, 128));
+    }
+
     function isBootstrappedSuperAdmin() {
       return isSignedIn()
         && request.auth.token.email_verified == true
@@ -71,7 +77,10 @@ service cloud.firestore {
     }
 
     function isCenterActive(centerId) {
-      return centerExists(centerId) && get(/databases/$(database)/documents/centers/$(centerId)).data.isActive == true;
+      return centerExists(centerId)
+        && get(/databases/$(database)/documents/centers/$(centerId)).data.isActive == true
+        && (!('archived' in get(/databases/$(database)/documents/centers/$(centerId)).data)
+          || get(/databases/$(database)/documents/centers/$(centerId)).data.archived == false);
     }
 
     // -------------------------------------------------------------------------
@@ -80,7 +89,7 @@ service cloud.firestore {
 
     function isValidCenter(data, centerId) {
       return data.keys().hasAll(['id', 'name', 'courses', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'courses', 'isActive', 'adminEmail', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'courses', 'isActive', 'adminEmail', 'logoUrl', 'plan', 'previousPlan', 'subscriptionStatus', 'subscriptionExpiresAt', 'trialEndsAt', 'monthlyPrice', 'paymentStatus', 'lastActivityAt', 'blockedReason', 'archived', 'deletedAt', 'deletedBy', 'createdBy', 'createdAt', 'updatedAt'])
         && data.id == centerId
         && isValidId(data.id)
         && isValidString(data.name, 2, 120)
@@ -90,6 +99,17 @@ service cloud.firestore {
         && data.courses[0] is string
         && data.isActive is bool
         && (!('adminEmail' in data) || isValidString(data.adminEmail, 0, 150))
+        && (!('logoUrl' in data) || isValidString(data.logoUrl, 0, 300000))
+        && (!('plan' in data) || data.plan in ['trial', 'basic', 'pro', 'enterprise'])
+        && (!('previousPlan' in data) || data.previousPlan == null || data.previousPlan in ['trial', 'basic', 'pro', 'enterprise'])
+        && (!('subscriptionStatus' in data) || data.subscriptionStatus in ['trial', 'active', 'expiring', 'expired', 'unpaid', 'cancelled', 'blocked'])
+        && (!('subscriptionExpiresAt' in data) || data.subscriptionExpiresAt == null || data.subscriptionExpiresAt is timestamp)
+        && (!('trialEndsAt' in data) || data.trialEndsAt == null || data.trialEndsAt is timestamp)
+        && (!('monthlyPrice' in data) || (data.monthlyPrice is number && data.monthlyPrice >= 0 && data.monthlyPrice <= 1000000))
+        && (!('paymentStatus' in data) || data.paymentStatus in ['paid', 'pending', 'overdue', 'trial'])
+        && (!('lastActivityAt' in data) || data.lastActivityAt == null || data.lastActivityAt is timestamp)
+        && (!('blockedReason' in data) || isValidString(data.blockedReason, 0, 300))
+        && isValidArchiveFields(data)
         && isValidString(data.createdBy, 1, 128)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -97,7 +117,7 @@ service cloud.firestore {
 
     function isValidUserAccount(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'fullName', 'role', 'centerId', 'isActive', 'mustChangePassword', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'fullName', 'phone', 'role', 'centerId', 'isActive', 'mustChangePassword', 'linkedRecordId', 'inviteCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'phone', 'role', 'centerId', 'isActive', 'mustChangePassword', 'language', 'mfaEnabled', 'linkedRecordId', 'inviteCode', 'createdAt', 'updatedAt'])
         && data.uid == uid
         && isValidId(data.uid)
         && isValidString(data.email, 3, 150)
@@ -107,6 +127,8 @@ service cloud.firestore {
         && isValidId(data.centerId)
         && data.isActive is bool
         && data.mustChangePassword is bool
+        && (!('language' in data) || data.language in ['tj', 'ru', 'en'])
+        && (!('mfaEnabled' in data) || data.mfaEnabled is bool)
         && (!('linkedRecordId' in data) || isValidString(data.linkedRecordId, 0, 128))
         && (!('inviteCode' in data) || isValidString(data.inviteCode, 0, 64))
         && data.createdAt is timestamp
@@ -134,7 +156,7 @@ service cloud.firestore {
 
     function isValidTeacher(data, teacherId) {
       return data.keys().hasAll(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == teacherId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -147,30 +169,32 @@ service cloud.firestore {
         && data.courses.size() <= 10
         && data.courses[0] is string
         && data.isActive is bool
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidGroup(data, groupId) {
       return data.keys().hasAll(['id', 'centerId', 'name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == groupId
         && isValidId(data.id)
         && isValidId(data.centerId)
         && isValidString(data.name, 2, 120)
-        && isValidString(data.course, 2, 60)
+        && isValidString(data.course, 1, 60)
         && isValidId(data.teacherId)
         && isValidString(data.teacherUid, 1, 128)
         && isValidString(data.teacherName, 2, 120)
         && isValidString(data.schedule, 0, 100)
         && data.isActive is bool
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidStudent(data, studentId) {
       return data.keys().hasAll(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == studentId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -183,13 +207,14 @@ service cloud.firestore {
         && isValidString(data.course, 1, 60)
         && isValidString(data.teacherUid, 1, 128)
         && data.isActive is bool
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidJournalEntry(data, entryId) {
       return data.keys().hasAll(['id', 'centerId', 'groupId', 'teacherUid', 'studentId', 'studentUid', 'studentName', 'date', 'attendance', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'teacherUid', 'studentId', 'studentUid', 'studentName', 'date', 'attendance', 'grade', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'teacherUid', 'studentId', 'studentUid', 'studentName', 'date', 'attendance', 'grade', 'note', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == entryId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -203,13 +228,14 @@ service cloud.firestore {
         && data.attendance in ['present', 'absent', 'late']
         && (!('grade' in data) || data.grade == null || (data.grade is number && data.grade >= 0 && data.grade <= 100))
         && (!('note' in data) || isValidString(data.note, 0, 300))
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAttendance(data, attendanceId) {
       return data.keys().hasAll(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'status', 'teacherId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'status', 'teacherId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'status', 'teacherId', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == attendanceId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -221,13 +247,14 @@ service cloud.firestore {
         && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.status in ['present', 'absent', 'late']
         && isValidString(data.teacherId, 1, 128)
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidGrade(data, gradeId) {
       return data.keys().hasAll(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'score', 'comment', 'teacherId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'score', 'comment', 'teacherId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'groupId', 'studentId', 'studentUid', 'studentName', 'date', 'score', 'comment', 'teacherId', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == gradeId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -240,13 +267,14 @@ service cloud.firestore {
         && data.score is number && data.score >= 0 && data.score <= 100
         && isValidString(data.comment, 0, 300)
         && isValidString(data.teacherId, 1, 128)
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidWeeklyTest(data, testId) {
       return data.keys().hasAll(['id', 'centerId', 'course', 'groupId', 'title', 'durationMinutes', 'teacherUid', 'teacherName', 'isPublished', 'questions', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'course', 'groupId', 'title', 'description', 'durationMinutes', 'teacherUid', 'teacherName', 'isPublished', 'status', 'publishedAt', 'dueDate', 'questions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'course', 'groupId', 'title', 'description', 'durationMinutes', 'teacherUid', 'teacherName', 'isPublished', 'status', 'publishedAt', 'dueDate', 'questions', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.id == testId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -265,13 +293,14 @@ service cloud.firestore {
         && data.questions.size() >= 1
         && data.questions.size() <= 30
         && data.questions[0] is map
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidTestAnswerKey(data, testId) {
       return data.keys().hasAll(['testId', 'centerId', 'teacherUid', 'answers', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['testId', 'centerId', 'teacherUid', 'answers', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['testId', 'centerId', 'teacherUid', 'answers', 'archived', 'deletedAt', 'deletedBy', 'createdAt', 'updatedAt'])
         && data.testId == testId
         && isValidId(data.testId)
         && isValidId(data.centerId)
@@ -280,13 +309,14 @@ service cloud.firestore {
         && data.answers.size() >= 1
         && data.answers.size() <= 30
         && data.answers[0] is map
+        && isValidArchiveFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidTestSubmission(data, submissionId) {
       return data.keys().hasAll(['id', 'centerId', 'testId', 'testTitle', 'course', 'groupId', 'studentId', 'studentUid', 'studentName', 'teacherUid', 'answers', 'autoScore', 'manualScore', 'totalScore', 'maxScore', 'percentage', 'status', 'submittedAt'])
-        && data.keys().hasOnly(['id', 'centerId', 'testId', 'testTitle', 'course', 'groupId', 'studentId', 'studentUid', 'studentName', 'teacherUid', 'answers', 'autoScore', 'manualScore', 'totalScore', 'maxScore', 'percentage', 'timeSpentSeconds', 'status', 'submittedAt', 'gradedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'testId', 'testTitle', 'course', 'groupId', 'studentId', 'studentUid', 'studentName', 'teacherUid', 'answers', 'autoScore', 'manualScore', 'totalScore', 'maxScore', 'percentage', 'timeSpentSeconds', 'status', 'archived', 'deletedAt', 'deletedBy', 'submittedAt', 'gradedAt'])
         && data.id == submissionId
         && isValidId(data.id)
         && isValidId(data.centerId)
@@ -309,8 +339,111 @@ service cloud.firestore {
         && data.percentage is number && data.percentage >= 0 && data.percentage <= 100
         && (!('timeSpentSeconds' in data) || (data.timeSpentSeconds is number && data.timeSpentSeconds >= 0 && data.timeSpentSeconds <= 10800))
         && data.status in ['pending_review', 'graded']
+        && isValidArchiveFields(data)
         && data.submittedAt is timestamp
-        && (!('gradedAt' in data) || data.gradedAt is timestamp);
+        && (!('gradedAt' in data) || data.gradedAt == null || data.gradedAt is timestamp);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'centerId', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'entityName', 'createdAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'entityName', 'details', 'createdAt'])
+        && data.id == logId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.actorUid, 1, 128)
+        && isValidString(data.actorName, 1, 120)
+        && data.actorRole in ['super_admin', 'admin', 'teacher', 'student']
+        && data.action in ['archive', 'restore', 'delete', 'create_user', 'reset_password', 'create_center', 'toggle_center', 'change_plan', 'extend_subscription', 'send_notification', 'block_center', 'unblock_center', 'super_ai_action']
+        && data.entityType in ['center', 'student', 'teacher', 'group', 'test', 'question', 'journal', 'user', 'subscription', 'notification', 'report']
+        && isValidString(data.entityId, 1, 128)
+        && isValidString(data.entityName, 1, 200)
+        && (!('details' in data) || isValidString(data.details, 0, 400))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSubscriptionPayment(data, paymentId) {
+      return data.keys().hasAll(['id', 'centerId', 'centerName', 'plan', 'amount', 'currency', 'status', 'kind', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'centerName', 'plan', 'previousPlan', 'amount', 'currency', 'status', 'kind', 'paidAt', 'dueDate', 'note', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id == paymentId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.centerName, 1, 120)
+        && data.plan in ['trial', 'basic', 'pro', 'enterprise']
+        && (!('previousPlan' in data) || data.previousPlan == null || data.previousPlan in ['trial', 'basic', 'pro', 'enterprise'])
+        && data.amount is number && data.amount >= 0 && data.amount <= 10000000
+        && isValidString(data.currency, 1, 12)
+        && data.status in ['paid', 'pending', 'overdue', 'refunded']
+        && data.kind in ['payment', 'invoice', 'renewal', 'upgrade']
+        && (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp)
+        && (!('dueDate' in data) || data.dueDate == null || data.dueDate is timestamp)
+        && (!('note' in data) || isValidString(data.note, 0, 400))
+        && isValidString(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCenterNotification(data, notificationId) {
+      return data.keys().hasAll(['id', 'centerId', 'centerName', 'title', 'message', 'severity', 'readByAdmin', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'centerId', 'centerName', 'title', 'message', 'severity', 'readByAdmin', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.id == notificationId
+        && isValidId(data.id)
+        && isValidId(data.centerId)
+        && isValidString(data.centerName, 1, 120)
+        && isValidString(data.title, 1, 160)
+        && isValidString(data.message, 1, 2000)
+        && data.severity in ['info', 'warning', 'critical']
+        && data.readByAdmin is bool
+        && isValidString(data.createdByUid, 1, 128)
+        && isValidString(data.createdByName, 1, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSuperAiSession(data, sessionId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'title', 'language', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'title', 'language', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'])
+        && data.id == sessionId
+        && isValidId(data.id)
+        && data.ownerUid == request.auth.uid
+        && isValidString(data.title, 1, 160)
+        && data.language in ['tj', 'ru', 'en']
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 1000
+        && isValidString(data.lastMessagePreview, 0, 300)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSuperAiMessage(data, messageId, sessionId) {
+      return data.keys().hasAll(['id', 'sessionId', 'ownerUid', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['id', 'sessionId', 'ownerUid', 'role', 'content', 'payload', 'actionStatus', 'createdAt'])
+        && data.id == messageId
+        && isValidId(data.id)
+        && data.sessionId == sessionId
+        && isValidId(data.sessionId)
+        && data.ownerUid == request.auth.uid
+        && data.role in ['user', 'assistant']
+        && isValidString(data.content, 0, 12000)
+        && (!('payload' in data) || data.payload == null || data.payload is map)
+        && (!('actionStatus' in data) || data.actionStatus in ['none', 'pending', 'confirmed', 'cancelled'])
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSuperAiActionLog(data, actionId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'centerId', 'centerName', 'actionType', 'summary', 'beforeSummary', 'afterSummary', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'sessionId', 'actorUid', 'actorName', 'centerId', 'centerName', 'actionType', 'summary', 'beforeSummary', 'afterSummary', 'status', 'createdAt'])
+        && data.id == actionId
+        && isValidId(data.id)
+        && (!('sessionId' in data) || isValidString(data.sessionId, 0, 128))
+        && isValidString(data.actorUid, 1, 128)
+        && isValidString(data.actorName, 1, 120)
+        && isValidString(data.centerId, 1, 128)
+        && isValidString(data.centerName, 1, 120)
+        && data.actionType in ['change_plan', 'extend_subscription', 'change_status', 'create_notification', 'block_center', 'unblock_center', 'export_report']
+        && isValidString(data.summary, 1, 400)
+        && isValidString(data.beforeSummary, 0, 500)
+        && isValidString(data.afterSummary, 0, 500)
+        && data.status in ['confirmed', 'rejected']
+        && data.createdAt is timestamp;
     }
 
     // -------------------------------------------------------------------------
@@ -320,6 +453,11 @@ service cloud.firestore {
     // Connection test doc
     match /test/connection {
       allow get: if true;
+    }
+
+    // Login lockouts: server-only via Cloud Functions Admin SDK
+    match /login_lockouts/{emailHash} {
+      allow read, write: if false;
     }
 
     // Centers: super_admin manages all; center members can read their own center
@@ -343,7 +481,7 @@ service cloud.firestore {
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'courses', 'isActive', 'adminEmail', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'courses', 'isActive', 'adminEmail', 'logoUrl', 'plan', 'previousPlan', 'subscriptionStatus', 'subscriptionExpiresAt', 'trialEndsAt', 'monthlyPrice', 'paymentStatus', 'lastActivityAt', 'blockedReason', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
       allow delete: if isValidId(centerId) && isSuperAdmin();
     }
 
@@ -441,7 +579,7 @@ service cloud.firestore {
             && incoming().centerId == existing().centerId
             && incoming().isActive == existing().isActive
             && incoming().email == existing().email
-            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'fullName', 'phone', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'fullName', 'phone', 'language', 'mfaEnabled', 'updatedAt'])
           )
           || (
             isCenterAdmin(existing().centerId)
@@ -531,7 +669,7 @@ service cloud.firestore {
         && (
           (
             (isSuperAdmin() || isCenterAdmin(existing().centerId))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'courses', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'updatedAt'])
           )
           || (
             isSignedIn()
@@ -568,7 +706,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (isSuperAdmin() || isCenterAdmin(existing().centerId))
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'course', 'teacherId', 'teacherUid', 'teacherName', 'schedule', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
       allow delete: if isValidId(groupId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
     }
 
@@ -600,7 +738,7 @@ service cloud.firestore {
         && (
           (
             (isSuperAdmin() || isCenterAdmin(existing().centerId))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'fullName', 'email', 'phone', 'groupId', 'groupName', 'course', 'teacherUid', 'isActive', 'archived', 'deletedAt', 'deletedBy', 'updatedAt'])
           )
           || (
             isSignedIn()
@@ -646,8 +784,12 @@ service cloud.firestore {
           || isCenterAdmin(existing().centerId)
           || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['attendance', 'grade', 'note', 'updatedAt']);
-      allow delete: if isValidId(entryId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+        && incoming().diff(existing()).affectedKeys().hasOnly(['attendance', 'grade', 'note', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
+      allow delete: if isValidId(entryId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
+      );
     }
 
     // Attendance: {groupId}_{studentId}_{date}
@@ -697,8 +839,16 @@ service cloud.firestore {
             && get(/databases/$(database)/documents/groups/$(existing().groupId)).data.teacherUid == request.auth.uid
           )
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'studentName', 'teacherId', 'updatedAt']);
-      allow delete: if isValidId(attendanceId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'studentName', 'teacherId', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
+      allow delete: if isValidId(attendanceId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+        || (
+          isCenterTeacher(existing().centerId)
+          && existing().teacherId == request.auth.uid
+          && get(/databases/$(database)/documents/groups/$(existing().groupId)).data.teacherUid == request.auth.uid
+        )
+      );
     }
 
     // Grades: {groupId}_{studentId}_{date}
@@ -748,7 +898,7 @@ service cloud.firestore {
             && get(/databases/$(database)/documents/groups/$(existing().groupId)).data.teacherUid == request.auth.uid
           )
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'comment', 'studentName', 'teacherId', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'comment', 'studentName', 'teacherId', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
       allow delete: if isValidId(gradeId) && (
         isSuperAdmin()
         || isCenterAdmin(existing().centerId)
@@ -796,7 +946,7 @@ service cloud.firestore {
           || isCenterAdmin(existing().centerId)
           || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['course', 'groupId', 'title', 'description', 'durationMinutes', 'isPublished', 'status', 'publishedAt', 'dueDate', 'questions', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['course', 'groupId', 'title', 'description', 'durationMinutes', 'isPublished', 'status', 'publishedAt', 'dueDate', 'questions', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
       allow delete: if isValidId(testId) && (
         isSuperAdmin()
         || isCenterAdmin(existing().centerId)
@@ -804,16 +954,12 @@ service cloud.firestore {
       );
     }
 
-    // Protected Test Answer Keys: NEVER readable by students until after submission
+    // Protected Test Answer Keys: NEVER readable by students (even after submission)
     match /test_answer_keys/{testId} {
       allow get: if isValidId(testId) && (
         isSuperAdmin()
         || isCenterAdmin(existing().centerId)
         || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
-        || (
-          isCenterStudent(existing().centerId)
-          && exists(/databases/$(database)/documents/test_submissions/$(request.auth.uid + '_' + testId))
-        )
       );
       allow list: if isSuperAdmin()
         || isCenterAdmin(existing().centerId)
@@ -838,7 +984,7 @@ service cloud.firestore {
           || isCenterAdmin(existing().centerId)
           || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid && incoming().teacherUid == existing().teacherUid)
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'archived', 'deletedAt', 'deletedBy', 'updatedAt']);
       allow delete: if isValidId(testId) && (
         isSuperAdmin()
         || isCenterAdmin(existing().centerId)
@@ -846,7 +992,7 @@ service cloud.firestore {
       );
     }
 
-    // Test Submissions: One attempt only per student per test (ID = studentUid_testId)
+    // Test Submissions: Created/graded server-side via Cloud Function; students may only read own submissions
     match /test_submissions/{submissionId} {
       allow get: if isValidId(submissionId) && (
         isSuperAdmin()
@@ -865,12 +1011,6 @@ service cloud.firestore {
         && (
           isSuperAdmin()
           || isCenterAdmin(incoming().centerId)
-          || (
-            isCenterStudent(incoming().centerId)
-            && incoming().studentUid == request.auth.uid
-            && submissionId == (request.auth.uid + '_' + incoming().testId)
-            && !exists(/databases/$(database)/documents/test_submissions/$(submissionId))
-          )
         );
       allow update: if isValidId(submissionId)
         && isValidTestSubmission(incoming(), submissionId)
@@ -883,8 +1023,131 @@ service cloud.firestore {
           || isCenterAdmin(existing().centerId)
           || (isCenterTeacher(existing().centerId) && existing().teacherUid == request.auth.uid)
         )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'manualScore', 'totalScore', 'percentage', 'status', 'gradedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'manualScore', 'totalScore', 'percentage', 'status', 'gradedAt', 'archived', 'deletedAt', 'deletedBy']);
       allow delete: if isValidId(submissionId) && (isSuperAdmin() || isCenterAdmin(existing().centerId));
+    }
+
+    // Audit Log: Append-only activity log for centers and super_admin
+    match /auditLog/{logId} {
+      allow get: if isValidId(logId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId);
+      allow create: if isValidId(logId)
+        && isValidAuditLog(incoming(), logId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          isSuperAdmin()
+          || (isCenterAdmin(incoming().centerId) && incoming().actorRole == 'admin')
+          || (isCenterTeacher(incoming().centerId) && incoming().actorRole == 'teacher')
+        );
+      allow update, delete: if false;
+    }
+
+    // Platform Billing & Subscription Payments: Super Admin ONLY
+    match /subscription_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(paymentId)
+        && isSuperAdmin()
+        && isValidSubscriptionPayment(incoming(), paymentId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(paymentId)
+        && isSuperAdmin()
+        && isValidSubscriptionPayment(incoming(), paymentId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paidAt', 'dueDate', 'note', 'updatedAt']);
+      allow delete: if isValidId(paymentId) && isSuperAdmin();
+    }
+
+    // Center Notifications: Super Admin creates/manages; target Center Admin reads & marks read
+    match /center_notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (
+        isSuperAdmin()
+        || isCenterAdmin(existing().centerId)
+      );
+      allow list: if isSuperAdmin()
+        || isCenterAdmin(existing().centerId);
+      allow create: if isValidId(notificationId)
+        && isSuperAdmin()
+        && isValidCenterNotification(incoming(), notificationId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(notificationId)
+        && isValidCenterNotification(incoming(), notificationId)
+        && incoming().centerId == existing().centerId
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isCenterAdmin(existing().centerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['readByAdmin', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(notificationId) && isSuperAdmin();
+    }
+
+    // Super Admin AI Conversation Sessions & Messages: strictly owned by super_admin
+    match /super_ai_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isSuperAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isSuperAdmin() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(sessionId)
+        && isSuperAdmin()
+        && isValidSuperAiSession(incoming(), sessionId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId)
+        && isSuperAdmin()
+        && existing().ownerUid == request.auth.uid
+        && isValidSuperAiSession(incoming(), sessionId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'language', 'messageCount', 'lastMessagePreview', 'updatedAt']);
+      allow delete: if isValidId(sessionId) && isSuperAdmin() && existing().ownerUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(sessionId) && isValidId(messageId) && isSuperAdmin()
+          && get(/databases/$(database)/documents/super_ai_sessions/$(sessionId)).data.ownerUid == request.auth.uid;
+        allow list: if isValidId(sessionId) && isSuperAdmin() && existing().ownerUid == request.auth.uid;
+        allow create: if isValidId(sessionId) && isValidId(messageId)
+          && isSuperAdmin()
+          && isValidSuperAiMessage(incoming(), messageId, sessionId)
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/super_ai_sessions/$(sessionId)).data.ownerUid == request.auth.uid;
+        allow update: if isValidId(sessionId) && isValidId(messageId)
+          && isSuperAdmin()
+          && existing().ownerUid == request.auth.uid
+          && isValidSuperAiMessage(incoming(), messageId, sessionId)
+          && incoming().sessionId == existing().sessionId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['actionStatus', 'payload']);
+        allow delete: if isValidId(sessionId) && isValidId(messageId) && isSuperAdmin() && existing().ownerUid == request.auth.uid;
+      }
+    }
+
+    // Super Admin AI Confirmed/Cancelled Action History: Append-only
+    match /super_ai_action_logs/{actionId} {
+      allow get: if isValidId(actionId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(actionId)
+        && isSuperAdmin()
+        && isValidSuperAiActionLog(incoming(), actionId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

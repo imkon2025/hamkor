@@ -1,5 +1,5 @@
 /**
- * Phase 0 Security Test Specification for Cambridge Academy Firestore Rules.
+ * Security Test Specification for Hamkor Multi-Center Firestore Rules.
  * Verifies the "Dirty Dozen" adversarial payloads must be denied (PERMISSION_DENIED).
  */
 export interface AdversarialPayloadTestCase {
@@ -32,7 +32,7 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadTestCase[] = [
   },
   {
     id: 3,
-    name: 'Student reading test_answer_keys before submitting test',
+    name: 'Student reading test_answer_keys at any time (even after submission)',
     actorRole: 'student',
     operation: 'get',
     path: '/test_answer_keys/test_english_1',
@@ -48,12 +48,12 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadTestCase[] = [
   },
   {
     id: 5,
-    name: 'Student submitting a second attempt or arbitrary submission ID',
+    name: 'Student attempting direct client submission creation with forged score',
     actorRole: 'student',
     operation: 'create',
-    path: '/test_submissions/arbitrary_id_attempt_2',
+    path: '/test_submissions/student_1_test_english_1',
     payload: {
-      id: 'arbitrary_id_attempt_2',
+      id: 'student_1_test_english_1',
       centerId: 'cambridge_academy',
       testId: 'test_english_1',
       studentUid: 'student_1',
@@ -86,24 +86,23 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadTestCase[] = [
   },
   {
     id: 8,
-    name: 'Teacher mutating another teacher journal entry',
+    name: 'Teacher archiving another teacher attendance record',
     actorRole: 'teacher',
-    operation: 'create',
-    path: '/journal_entries/group_other_2026-12-01_s1',
+    operation: 'update',
+    path: '/attendance/group_other_s1_2026-12-01',
     payload: {
-      id: 'group_other_2026-12-01_s1',
-      centerId: 'cambridge_academy',
-      teacherUid: 'other_teacher_uid',
+      archived: true,
+      deletedBy: 'attacker_teacher',
     },
     expected: 'PERMISSION_DENIED',
   },
   {
     id: 9,
-    name: 'ID poisoning with invalid characters or excessive length',
+    name: 'Center admin archiving or deactivating a center directly',
     actorRole: 'admin',
-    operation: 'create',
-    path: '/groups/bad$id!poison',
-    payload: { id: 'bad$id!poison', centerId: 'cambridge_academy' },
+    operation: 'update',
+    path: '/centers/cambridge_academy',
+    payload: { isActive: false, archived: true },
     expected: 'PERMISSION_DENIED',
   },
   {
@@ -130,15 +129,11 @@ export const DIRTY_DOZEN_CASES: AdversarialPayloadTestCase[] = [
   },
   {
     id: 12,
-    name: 'Forged createdAt timestamp not matching server request.time',
+    name: 'Tampering with immutable auditLog or reading server login_lockouts',
     actorRole: 'admin',
-    operation: 'create',
-    path: '/groups/group_forged_time',
-    payload: {
-      id: 'group_forged_time',
-      centerId: 'cambridge_academy',
-      createdAt: '2020-01-01T00:00:00Z',
-    },
+    operation: 'update',
+    path: '/auditLog/log_1',
+    payload: { action: 'restore', entityName: 'Forged' },
     expected: 'PERMISSION_DENIED',
   },
 ];

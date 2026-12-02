@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -11,29 +12,30 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  Layers,
-  BookOpenCheck,
-  FileText,
-  Save,
-  Plus,
-  CheckCircle2,
   AlertCircle,
-  X,
-  Calendar,
+  Archive,
+  ArchiveRestore,
   BarChart3,
-  Send,
+  BookOpenCheck,
+  Calendar,
+  CheckCircle2,
   EyeOff,
+  FileText,
+  Layers,
+  Pencil,
+  Plus,
+  Save,
+  Send,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   buildFirestoreErrorInfo,
   db,
   OperationType,
-  handleFirestoreError,
 } from '../firebase';
 import {
   AnswerKeyItem,
-  ATTENDANCE_LABELS_TG,
   AttendanceRecord,
   AttendanceStatus,
   BLUEPRINT_LIMITS,
@@ -41,35 +43,32 @@ import {
   GradeRecord,
   Group,
   Student,
+  TestAnswerKey,
   TestQuestion,
   TestStatus,
   TestSubmission,
   UserAccount,
   WeeklyTest,
 } from '../types';
-import { ReportsWorkspace } from './ReportsWorkspace';
+import { useTranslation } from '../i18n/LanguageContext';
+import {
+  callGradeWrittenSubmission,
+  extractCloudFunctionError,
+} from '../services/cloudFunctions';
+import { daysRemainingUntilPurge, logAuditEvent } from '../utils/auditLog';
+import {
+  formatTimestampLocalDate,
+  getLocalDateString,
+  toTimestampMillis,
+} from '../utils/date';
+import { ConfirmArchiveModal } from './ConfirmArchiveModal';
 import { HamkorLogo } from './HamkorLogo';
-
-function toTimestampMillis(ts: unknown): number {
-  if (!ts) return 0;
-  if (typeof ts === 'object' && ts !== null && 'toMillis' in ts && typeof (ts as { toMillis: unknown }).toMillis === 'function') {
-    return (ts as { toMillis: () => number }).toMillis();
-  }
-  if (typeof ts === 'object' && ts !== null && 'seconds' in ts && typeof (ts as { seconds: unknown }).seconds === 'number') {
-    return (ts as { seconds: number }).seconds * 1000;
-  }
-  if (ts instanceof Date) return ts.getTime();
-  if (typeof ts === 'string' || typeof ts === 'number') {
-    const parsed = new Date(ts).getTime();
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
-}
+import { ReportsWorkspace } from './ReportsWorkspace';
 
 function formatDateLabel(ts: unknown): string {
-  const ms = toTimestampMillis(ts);
-  if (!ms) return '';
-  return new Date(ms).toISOString().slice(0, 10);
+  if (!ts) return '';
+  const formatted = formatTimestampLocalDate(ts);
+  return formatted === '—' ? '' : formatted;
 }
 
 interface DraftQuestionInput {
@@ -92,7 +91,7 @@ const createEmptyQuestion = (index: number): DraftQuestionInput => ({
   points: 20,
 });
 
-type TeacherTab = 'journal' | 'groups' | 'tests' | 'reports';
+type TeacherTab = 'journal' | 'groups' | 'tests' | 'archive' | 'reports';
 
 interface TeacherPanelProps {
   currentUser: UserAccount;
@@ -106,23 +105,30 @@ interface DraftJournalRow {
 }
 
 export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
+  const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<TeacherTab>('journal');
-  const [groups, setGroups] = useState<Group[]>([]);
-  const [students, setStudents] = useState<Student[]>([]);
-  const [tests, setTests] = useState<WeeklyTest[]>([]);
-  const [submissions, setSubmissions] = useState<TestSubmission[]>([]);
-  const [recentDates, setRecentDates] = useState<string[]>([]);
+  const [rawGroups, setRawGroups] = useState<Group[]>([]);
+  const [rawStudents, setRawStudents] = useState<Student[]>([]);
+  const [rawTests, setRawTests] = useState<WeeklyTest[]>([]);
+  const [rawSubmissions, setRawSubmissions] = useState<TestSubmission[]>([]);
+  const [rawAttendanceDocs, setRawAttendanceDocs] = useState<AttendanceRecord[]>([]);
+  const [rawGradeDocs, setRawGradeDocs] = useState<GradeRecord[]>([]);
 
   const [selectedGroupId, setSelectedGroupId] = useState('');
-  const [journalDate, setJournalDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [journalDate, setJournalDate] = useState(() => getLocalDateString());
   const [journalDraft, setJournalDraft] = useState<Record<string, DraftJournalRow>>({});
   const [existingAttendanceIds, setExistingAttendanceIds] = useState<Set<string>>(new Set());
   const [existingGradeIds, setExistingGradeIds] = useState<Set<string>>(new Set());
+  const [activeRowIds, setActiveRowIds] = useState<Set<string>>(new Set());
   const [loadingJournal, setLoadingJournal] = useState(false);
   const [savingJournal, setSavingJournal] = useState(false);
 
-  // Create test modal
+  // Create / Edit test modal
   const [testModalOpen, setTestModalOpen] = useState(false);
+  const [editingTest, setEditingTest] = useState<WeeklyTest | null>(null);
+  const [editingKeyExists, setEditingKeyExists] = useState(true);
+  const [initialQuestionIds, setInitialQuestionIds] = useState<string[]>([]);
+  const [loadingEditTest, setLoadingEditTest] = useState(false);
   const [testTitle, setTestTitle] = useState('');
   const [testDescription, setTestDescription] = useState('');
   const [testGroupId, setTestGroupId] = useState('');
@@ -136,9 +142,20 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
   const [modalError, setModalError] = useState<string | null>(null);
   const [togglingTestId, setTogglingTestId] = useState<string | null>(null);
 
-  // Manual grading modal
+  // Manual grading / submission inspection modal
+  const [submissionFilter, setSubmissionFilter] = useState<'all' | 'pending_review' | 'graded'>('all');
   const [gradingSub, setGradingSub] = useState<TestSubmission | null>(null);
   const [manualPoints, setManualPoints] = useState<Record<string, string>>({});
+  const [savingManualGrade, setSavingManualGrade] = useState(false);
+  const [gradingModalError, setGradingModalError] = useState<string | null>(null);
+
+  // Confirm Archive modal
+  const [archiveTarget, setArchiveTarget] = useState<{
+    kind: 'test' | 'journal';
+    id: string;
+    label: string;
+  } | null>(null);
+  const [archivingBusy, setArchivingBusy] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -152,11 +169,10 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Group);
         list.sort((a, b) => a.name.localeCompare(b.name));
-        setGroups(list);
+        setRawGroups(list);
       },
       (err) => {
         console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'groups')));
-        setFeedback({ type: 'error', text: 'Боркунии рӯйхати гурӯҳҳо муяссар нашуд.' });
       }
     );
 
@@ -169,7 +185,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Student);
         list.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        setStudents(list);
+        setRawStudents(list);
       },
       (err) => {
         console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'students')));
@@ -183,11 +199,10 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
         where('teacherUid', '==', currentUser.uid)
       ),
       (snap) => {
-        setTests(snap.docs.map((d) => d.data() as WeeklyTest));
+        setRawTests(snap.docs.map((d) => d.data() as WeeklyTest));
       },
       (err) => {
         console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'tests')));
-        setFeedback({ type: 'error', text: 'Боркунии тестҳо имконнопазир шуд.' });
       }
     );
 
@@ -198,10 +213,46 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
         where('teacherUid', '==', currentUser.uid)
       ),
       (snap) => {
-        setSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
+        setRawSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
       },
       (err) => {
         console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'test_submissions')));
+      }
+    );
+
+    const unsubAtt = onSnapshot(
+      query(
+        collection(db, 'attendance'),
+        where('centerId', '==', center.id),
+        where('teacherId', '==', currentUser.uid)
+      ),
+      (snap) => {
+        setRawAttendanceDocs(snap.docs.map((d) => d.data() as AttendanceRecord));
+      },
+      (err) => {
+        console.error(
+          'Firestore Error:',
+          JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'attendance'))
+        );
+        setFeedback({ type: 'error', text: t.teacher.journalLoadError });
+      }
+    );
+
+    const unsubGrades = onSnapshot(
+      query(
+        collection(db, 'grades'),
+        where('centerId', '==', center.id),
+        where('teacherId', '==', currentUser.uid)
+      ),
+      (snap) => {
+        setRawGradeDocs(snap.docs.map((d) => d.data() as GradeRecord));
+      },
+      (err) => {
+        console.error(
+          'Firestore Error:',
+          JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'grades'))
+        );
+        setFeedback({ type: 'error', text: t.teacher.journalLoadError });
       }
     );
 
@@ -210,8 +261,94 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       unsubStudents();
       unsubTests();
       unsubSubs();
+      unsubAtt();
+      unsubGrades();
     };
-  }, [center.id, currentUser.uid]);
+  }, [center.id, currentUser.uid, t.teacher.journalLoadError]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (testModalOpen && !savingTest) {
+        setTestModalOpen(false);
+        setEditingTest(null);
+      } else if (gradingSub && !savingManualGrade) {
+        setGradingSub(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [testModalOpen, savingTest, gradingSub, savingManualGrade]);
+
+  const groups = useMemo(() => rawGroups.filter((g) => g.archived !== true), [rawGroups]);
+  const students = useMemo(() => rawStudents.filter((s) => s.archived !== true), [rawStudents]);
+  const tests = useMemo(() => rawTests.filter((tst) => tst.archived !== true), [rawTests]);
+  const submissions = useMemo(
+    () =>
+      [...rawSubmissions.filter((s) => s.archived !== true)].sort(
+        (a, b) =>
+          toTimestampMillis(b.submittedAt ?? b.gradedAt) -
+          toTimestampMillis(a.submittedAt ?? a.gradedAt)
+      ),
+    [rawSubmissions]
+  );
+  const filteredSubmissions = useMemo(() => {
+    if (submissionFilter === 'all') return submissions;
+    return submissions.filter((s) => s.status === submissionFilter);
+  }, [submissions, submissionFilter]);
+
+  const archivedTests = useMemo(
+    () =>
+      rawTests
+        .filter((tst) => tst.archived === true)
+        .sort((a, b) => toTimestampMillis(b.deletedAt) - toTimestampMillis(a.deletedAt)),
+    [rawTests]
+  );
+
+  const archivedJournalEntries = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        id: string;
+        studentName: string;
+        groupId: string;
+        date: string;
+        status?: AttendanceStatus;
+        score?: number;
+        deletedAt: unknown;
+      }
+    >();
+
+    for (const a of rawAttendanceDocs) {
+      if (a.archived === true) {
+        map.set(a.id, {
+          id: a.id,
+          studentName: a.studentName,
+          groupId: a.groupId,
+          date: a.date,
+          status: a.status,
+          deletedAt: a.deletedAt,
+        });
+      }
+    }
+    for (const g of rawGradeDocs) {
+      if (g.archived === true) {
+        const existing = map.get(g.id);
+        map.set(g.id, {
+          id: g.id,
+          studentName: g.studentName,
+          groupId: g.groupId,
+          date: g.date,
+          status: existing?.status,
+          score: g.score,
+          deletedAt: existing?.deletedAt || g.deletedAt,
+        });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => toTimestampMillis(b.deletedAt) - toTimestampMillis(a.deletedAt)
+    );
+  }, [rawAttendanceDocs, rawGradeDocs]);
 
   useEffect(() => {
     if (groups.length === 0) return;
@@ -243,31 +380,19 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
     [students, selectedGroupId]
   );
 
-  // Load recent lesson dates for the selected group
-  useEffect(() => {
-    if (!selectedGroupId) {
-      setRecentDates([]);
-      return;
-    }
-    const unsubRecent = onSnapshot(
-      query(
-        collection(db, 'attendance'),
-        where('centerId', '==', center.id),
-        where('teacherId', '==', currentUser.uid),
-        where('groupId', '==', selectedGroupId)
-      ),
-      (snap) => {
-        const uniqueDates = Array.from(
-          new Set(snap.docs.map((d) => (d.data() as AttendanceRecord).date))
-        ).sort((a, b) => b.localeCompare(a));
-        setRecentDates(uniqueDates.slice(0, 7));
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
-    );
-    return () => unsubRecent();
-  }, [center.id, currentUser.uid, selectedGroupId]);
+  const recentDates = useMemo(() => {
+    if (!selectedGroupId) return [];
+    const uniqueDates = Array.from(
+      new Set(
+        rawAttendanceDocs
+          .filter((a) => a.groupId === selectedGroupId && a.archived !== true)
+          .map((a) => a.date)
+      )
+    ).sort((a, b) => b.localeCompare(a));
+    return uniqueDates.slice(0, 7);
+  }, [rawAttendanceDocs, selectedGroupId]);
 
-  // Load attendance + grades for selected group & date
+  // Load attendance + grades for selected group & date (tracks raw IDs even if archived so re-save restores)
   useEffect(() => {
     if (!selectedGroupId || !journalDate) return;
     let active = true;
@@ -300,18 +425,25 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
         const attMap: Record<string, AttendanceRecord> = {};
         const attIds = new Set<string>();
+        const activeIds = new Set<string>();
         attSnap.docs.forEach((d) => {
           const rec = d.data() as AttendanceRecord;
-          attMap[rec.studentId] = rec;
           attIds.add(rec.id);
+          if (rec.archived !== true) {
+            attMap[rec.studentId] = rec;
+            activeIds.add(rec.id);
+          }
         });
 
         const grMap: Record<string, GradeRecord> = {};
         const grIds = new Set<string>();
         gradeSnap.docs.forEach((d) => {
           const rec = d.data() as GradeRecord;
-          grMap[rec.studentId] = rec;
           grIds.add(rec.id);
+          if (rec.archived !== true) {
+            grMap[rec.studentId] = rec;
+            activeIds.add(rec.id);
+          }
         });
 
         const nextDraft: Record<string, DraftJournalRow> = {};
@@ -327,25 +459,31 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
         setExistingAttendanceIds(attIds);
         setExistingGradeIds(grIds);
+        setActiveRowIds(activeIds);
         setJournalDraft(nextDraft);
       } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'attendance_grades');
+        console.error(
+          'Firestore Error:',
+          JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'attendance_grades'))
+        );
+        if (active) {
+          setFeedback({ type: 'error', text: t.teacher.journalLoadError });
+        }
       } finally {
         if (active) setLoadingJournal(false);
       }
     };
 
-    loadDateJournal();
+    void loadDateJournal();
     return () => {
       active = false;
     };
-  }, [center.id, currentUser.uid, selectedGroupId, journalDate, groupStudents]);
+  }, [center.id, currentUser.uid, selectedGroupId, journalDate, groupStudents, t.teacher.journalLoadError]);
 
   const handleSaveAllJournal = async () => {
     if (!selectedGroupId || !journalDate || groupStudents.length === 0) return;
     setFeedback(null);
 
-    // Validate 0-100 grades first
     for (const st of groupStudents) {
       const row = journalDraft[st.id];
       if (row && row.score.trim() !== '') {
@@ -353,7 +491,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
         if (Number.isNaN(val) || val < 0 || val > 100) {
           setFeedback({
             type: 'error',
-            text: `Баҳои донишҷӯ «${st.fullName}» бояд аз 0 то 100 бошад.`,
+            text: `${st.fullName}: 0–100`,
           });
           return;
         }
@@ -365,6 +503,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       const batch = writeBatch(db);
       const nextAttIds = new Set(existingAttendanceIds);
       const nextGradeIds = new Set(existingGradeIds);
+      const nextActiveIds = new Set(activeRowIds);
 
       for (const st of groupStudents) {
         const row = journalDraft[st.id] ?? {
@@ -380,6 +519,9 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             status: row.status,
             studentName: st.fullName,
             teacherId: currentUser.uid,
+            archived: false,
+            deletedAt: null,
+            deletedBy: '',
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -393,11 +535,13 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             date: journalDate,
             status: row.status,
             teacherId: currentUser.uid,
+            archived: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
           nextAttIds.add(docId);
         }
+        nextActiveIds.add(docId);
 
         const gradeRef = doc(db, 'grades', docId);
         if (row.score.trim() !== '') {
@@ -409,6 +553,9 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               comment: cleanComment,
               studentName: st.fullName,
               teacherId: currentUser.uid,
+              archived: false,
+              deletedAt: null,
+              deletedBy: '',
               updatedAt: serverTimestamp(),
             });
           } else {
@@ -423,26 +570,38 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               score: parsedScore,
               comment: cleanComment,
               teacherId: currentUser.uid,
+              archived: false,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
             nextGradeIds.add(docId);
           }
         } else if (existingGradeIds.has(docId)) {
-          batch.delete(gradeRef);
-          nextGradeIds.delete(docId);
+          batch.update(gradeRef, {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
         }
       }
 
       await batch.commit();
       setExistingAttendanceIds(nextAttIds);
       setExistingGradeIds(nextGradeIds);
+      setActiveRowIds(nextActiveIds);
       setFeedback({
         type: 'success',
-        text: `Журнали санаи ${journalDate} барои ${groupStudents.length} донишҷӯ бо муваффақият сабт карда шуд.`,
+        text: `${t.teacher.saveAll}: ${journalDate} (${groupStudents.length})`,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'attendance_grades_batch');
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(
+          buildFirestoreErrorInfo(err, OperationType.WRITE, 'attendance_grades_batch')
+        )
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
     } finally {
       setSavingJournal(false);
     }
@@ -450,6 +609,9 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
   const openCreateTestModal = () => {
     const defaultGrp = groups.find((g) => g.id === selectedGroupId) ?? groups[0];
+    setEditingTest(null);
+    setEditingKeyExists(true);
+    setInitialQuestionIds([]);
     setTestTitle('');
     setTestDescription('');
     setTestGroupId(defaultGrp?.id || '');
@@ -461,39 +623,89 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
     setTestModalOpen(true);
   };
 
-  const handleSaveOrPublishTest = async (publishNow: boolean) => {
+  const openEditTestModal = async (tst: WeeklyTest) => {
+    setFeedback(null);
+    setModalError(null);
+    setLoadingEditTest(true);
+    setEditingTest(tst);
+    setTestTitle(tst.title);
+    setTestDescription(tst.description || '');
+    setTestGroupId(tst.groupId);
+    setTestCourse(tst.course);
+    setTestDuration(tst.durationMinutes || 15);
+    setTestDueDate(tst.dueDate || '');
+    setInitialQuestionIds(tst.questions.map((q) => q.id));
+
+    try {
+      const keySnap = await getDoc(doc(db, 'test_answer_keys', tst.id));
+      setEditingKeyExists(keySnap.exists());
+      const keyData = keySnap.exists() ? (keySnap.data() as TestAnswerKey) : null;
+      const merged: DraftQuestionInput[] = tst.questions.map((q) => {
+        const keyItem = keyData?.answers.find((a) => a.questionId === q.id);
+        const opts: [string, string, string, string] = [
+          q.options?.[0] ?? '',
+          q.options?.[1] ?? '',
+          q.options?.[2] ?? '',
+          q.options?.[3] ?? '',
+        ];
+        return {
+          id: q.id,
+          type: q.type,
+          prompt: q.prompt,
+          options: opts,
+          correctIndex: typeof keyItem?.correctIndex === 'number' ? keyItem.correctIndex : 0,
+          sampleAnswer: keyItem?.sampleAnswer ?? '',
+          points: q.points || 20,
+        };
+      });
+      setDraftQuestions(merged.length > 0 ? merged : [createEmptyQuestion(1)]);
+      setTestModalOpen(true);
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(
+          buildFirestoreErrorInfo(err, OperationType.GET, `test_answer_keys/${tst.id}`)
+        )
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    } finally {
+      setLoadingEditTest(false);
+    }
+  };
+
+  const handleSaveOrPublishTest = async (publishAction: 'draft' | 'publish' | 'keep') => {
     setModalError(null);
     const isAllGroups = testGroupId === 'all';
     const grp = isAllGroups ? null : groups.find((g) => g.id === testGroupId);
-    const resolvedCourse = (isAllGroups ? testCourse : grp?.course ?? '').trim();
+    const resolvedCourse = (isAllGroups ? testCourse : grp?.course ?? editingTest?.course ?? '').trim();
     const trimmedTitle = testTitle.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
     const durationNum = Math.round(Number(testDuration));
 
-    if ((!isAllGroups && !grp) || !resolvedCourse || trimmedTitle.length < 2) {
-      setModalError('Лутфан номи тест (ҳадди ақал 2 аломат), гурӯҳ ва курсро пур кунед.');
+    if ((!isAllGroups && !grp && !editingTest) || !resolvedCourse || trimmedTitle.length < 2) {
+      setModalError(`${t.teacher.testTitleLabel} (${t.teacher.targetGroupLabel})`);
       return;
     }
     if (Number.isNaN(durationNum) || durationNum < 1 || durationNum > 180) {
-      setModalError('Вақти тест бояд аз 1 то 180 дақиқа бошад.');
+      setModalError(`${t.teacher.durationLabel}: 1–180`);
       return;
     }
     if (draftQuestions.length === 0 || draftQuestions.length > BLUEPRINT_LIMITS.QUESTIONS_MAX) {
-      setModalError(`Тест бояд аз 1 то ${BLUEPRINT_LIMITS.QUESTIONS_MAX} савол дошта бошад.`);
+      setModalError(`${t.teacher.questionsTitle}: 1–${BLUEPRINT_LIMITS.QUESTIONS_MAX}`);
       return;
     }
 
     for (let i = 0; i < draftQuestions.length; i++) {
       const dq = draftQuestions[i];
       if (!dq.prompt.trim()) {
-        setModalError(`Матни саволи ${i + 1}-ро ворид кунед.`);
+        setModalError(`${t.teacher.questionLabel} ${i + 1}: ${t.teacher.questionPromptPlaceholder}`);
         return;
       }
       if (dq.type === 'mcq' && dq.options.some((opt) => !opt.trim())) {
-        setModalError(`Ҳамаи 4 варианти саволи ${i + 1}-ро пур кунед.`);
+        setModalError(`${t.teacher.questionLabel} ${i + 1}: 4 ${t.teacher.optionPlaceholder}`);
         return;
       }
       if (Number(dq.points) < 1) {
-        setModalError(`Холи саволи ${i + 1} бояд на камтар аз 1 бошад.`);
+        setModalError(`${t.teacher.questionLabel} ${i + 1}: ${t.teacher.pointsLabel} >= 1`);
         return;
       }
     }
@@ -501,17 +713,15 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
     setSavingTest(true);
     setFeedback(null);
     try {
-      const testId = `test_${Date.now()}`;
-      const status: TestStatus = publishNow ? 'published' : 'draft';
       const questions: TestQuestion[] = draftQuestions.map((dq, idx) => ({
-        id: `q_${idx + 1}`,
+        id: dq.id || `q_${Date.now()}_${idx + 1}`,
         type: dq.type,
         prompt: dq.prompt.trim(),
         ...(dq.type === 'mcq' ? { options: dq.options.map((o) => o.trim()) } : {}),
         points: Math.max(1, Math.round(Number(dq.points) || 20)),
       }));
       const answers: AnswerKeyItem[] = draftQuestions.map((dq, idx) => ({
-        questionId: `q_${idx + 1}`,
+        questionId: questions[idx].id,
         type: dq.type,
         ...(dq.type === 'mcq'
           ? { correctIndex: dq.correctIndex }
@@ -521,56 +731,130 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       const cleanDesc =
         testDescription.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX) ||
         (isAllGroups
-          ? `Тести ҳафтаина барои ҳамаи гурӯҳҳои курси ${resolvedCourse}`
-          : `Тести ҳафтаина барои гурӯҳи ${grp?.name ?? ''}`);
+          ? `${resolvedCourse} — ${t.teacher.allCourseGroups}`
+          : `${grp?.name ?? resolvedCourse}`);
 
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'tests', testId), {
-        id: testId,
-        centerId: center.id,
-        course: resolvedCourse,
-        groupId: isAllGroups ? 'all' : grp!.id,
-        title: trimmedTitle,
-        description: cleanDesc,
-        durationMinutes: durationNum,
-        teacherUid: currentUser.uid,
-        teacherName: currentUser.fullName,
-        isPublished: publishNow,
-        status,
-        publishedAt: publishNow ? serverTimestamp() : null,
-        ...(testDueDate ? { dueDate: testDueDate } : {}),
-        questions,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'test_answer_keys', testId), {
-        testId,
-        centerId: center.id,
-        teacherUid: currentUser.uid,
-        answers,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-      setTestModalOpen(false);
+      if (editingTest) {
+        const nextPublished =
+          publishAction === 'publish'
+            ? true
+            : publishAction === 'draft'
+            ? false
+            : editingTest.isPublished;
+        const nextStatus: TestStatus = nextPublished
+          ? 'published'
+          : editingTest.status === 'unpublished'
+          ? 'unpublished'
+          : 'draft';
+
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'tests', editingTest.id), {
+          course: resolvedCourse,
+          groupId: isAllGroups ? 'all' : grp ? grp.id : editingTest.groupId,
+          title: trimmedTitle,
+          description: cleanDesc,
+          durationMinutes: durationNum,
+          isPublished: nextPublished,
+          status: nextStatus,
+          ...(nextPublished && !editingTest.publishedAt ? { publishedAt: serverTimestamp() } : {}),
+          ...(testDueDate ? { dueDate: testDueDate } : { dueDate: '' }),
+          questions,
+          updatedAt: serverTimestamp(),
+        });
+        if (editingKeyExists) {
+          batch.update(doc(db, 'test_answer_keys', editingTest.id), {
+            answers,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(doc(db, 'test_answer_keys', editingTest.id), {
+            testId: editingTest.id,
+            centerId: center.id,
+            teacherUid: currentUser.uid,
+            answers,
+            archived: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+
+        const currentIdSet = new Set(questions.map((q) => q.id));
+        const removedIds = initialQuestionIds.filter((qId) => !currentIdSet.has(qId));
+        if (removedIds.length > 0) {
+          await logAuditEvent({
+            actor: currentUser,
+            centerId: center.id,
+            action: 'archive',
+            entityType: 'question',
+            entityId: editingTest.id,
+            entityName: `${trimmedTitle} (${removedIds.length} ${t.teacher.questionsCount})`,
+          });
+        }
+
+        setTestModalOpen(false);
+        setEditingTest(null);
+        setFeedback({
+          type: 'success',
+          text: `${trimmedTitle} — ${t.teacher.updateTestBtn}`,
+        });
+      } else {
+        const publishNow = publishAction === 'publish';
+        const testId = `test_${Date.now()}`;
+        const status: TestStatus = publishNow ? 'published' : 'draft';
+
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'tests', testId), {
+          id: testId,
+          centerId: center.id,
+          course: resolvedCourse,
+          groupId: isAllGroups ? 'all' : grp!.id,
+          title: trimmedTitle,
+          description: cleanDesc,
+          durationMinutes: durationNum,
+          teacherUid: currentUser.uid,
+          teacherName: currentUser.fullName,
+          isPublished: publishNow,
+          status,
+          publishedAt: publishNow ? serverTimestamp() : null,
+          ...(testDueDate ? { dueDate: testDueDate } : {}),
+          questions,
+          archived: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'test_answer_keys', testId), {
+          testId,
+          centerId: center.id,
+          teacherUid: currentUser.uid,
+          answers,
+          archived: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+
+        setTestModalOpen(false);
+        setFeedback({
+          type: 'success',
+          text: publishNow
+            ? `${trimmedTitle} — ${t.teacher.statusPublished}`
+            : `${trimmedTitle} — ${t.teacher.statusDraft}`,
+        });
+      }
+
       setTestTitle('');
       setTestDescription('');
       setTestDueDate('');
       setDraftQuestions([createEmptyQuestion(1)]);
-      const targetMsg = isAllGroups
-        ? `ҳамаи гурӯҳҳои курси «${resolvedCourse}»`
-        : `гурӯҳи «${grp?.name ?? ''}»`;
-      setFeedback({
-        type: 'success',
-        text: publishNow
-          ? `Тести «${trimmedTitle}» бо муваффақият нашр шуд ва барои донишҷӯёни ${targetMsg} дастрас гардид.`
-          : `Тести «${trimmedTitle}» ҳамчун сиёҳнавис сабт шуд. Он то нашр кардан ба донишҷӯён намоён намешавад.`,
-      });
     } catch (err) {
-      const info = buildFirestoreErrorInfo(err, OperationType.CREATE, 'tests');
+      const info = buildFirestoreErrorInfo(
+        err,
+        editingTest ? OperationType.UPDATE : OperationType.CREATE,
+        'tests'
+      );
       console.error('Firestore Error:', JSON.stringify(info));
-      setModalError('Сабти тест иҷро нашуд. Лутфан маълумот ва дастрасиро санҷед.');
-      setFeedback({ type: 'error', text: 'Сабт ё нашри тест муваффақ нашуд.' });
+      setModalError(t.errors.noPermission);
     } finally {
       setSavingTest(false);
     }
@@ -589,76 +873,246 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       });
       setFeedback({
         type: 'success',
-        text: publish
-          ? `Тести «${test.title}» нашр шуд ва барои донишҷӯён дастрас гардид.`
-          : `Тести «${test.title}» аз нашр гирифта шуд.`,
+        text: `${test.title} — ${publish ? t.teacher.statusPublished : t.teacher.statusHidden}`,
       });
     } catch (err) {
       const info = buildFirestoreErrorInfo(err, OperationType.UPDATE, `tests/${test.id}`);
       console.error('Firestore Error:', JSON.stringify(info));
-      setFeedback({
-        type: 'error',
-        text: 'Тағйир додани ҳолати нашри тест имконнопазир шуд.',
-      });
+      setFeedback({ type: 'error', text: t.errors.noPermission });
     } finally {
       setTogglingTestId(null);
     }
   };
 
-  const handleSaveManualGrades = async () => {
-    if (!gradingSub) return;
-    let manualTotal = 0;
-    const updatedAnswers = gradingSub.answers.map((ans) => {
-      if (ans.writtenText !== undefined) {
-        const pts = Math.max(0, Number(manualPoints[ans.questionId] ?? ans.pointsAwarded ?? 0));
-        manualTotal += pts;
-        return { ...ans, pointsAwarded: pts, isCorrect: pts > 0 };
-      }
-      return ans;
-    });
-
-    const totalScore = gradingSub.autoScore + manualTotal;
-    const percentage = Math.min(100, Math.round((totalScore / gradingSub.maxScore) * 100));
-
+  const handleConfirmArchive = async () => {
+    if (!archiveTarget) return;
+    setArchivingBusy(true);
+    setFeedback(null);
     try {
-      await updateDoc(doc(db, 'test_submissions', gradingSub.id), {
-        answers: updatedAnswers,
-        manualScore: manualTotal,
-        totalScore,
-        percentage,
-        status: 'graded',
-        gradedAt: serverTimestamp(),
-      });
-      setGradingSub(null);
-      setFeedback({ type: 'success', text: 'Баҳои саволҳои хаттӣ сабт карда шуд.' });
+      const batch = writeBatch(db);
+      if (archiveTarget.kind === 'test') {
+        batch.update(doc(db, 'tests', archiveTarget.id), {
+          archived: true,
+          deletedAt: serverTimestamp(),
+          deletedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+        const keySnap = await getDoc(doc(db, 'test_answer_keys', archiveTarget.id)).catch(() => null);
+        if (keySnap?.exists()) {
+          batch.update(doc(db, 'test_answer_keys', archiveTarget.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'archive',
+          entityType: 'test',
+          entityId: archiveTarget.id,
+          entityName: archiveTarget.label,
+        });
+      } else {
+        if (existingAttendanceIds.has(archiveTarget.id)) {
+          batch.update(doc(db, 'attendance', archiveTarget.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (existingGradeIds.has(archiveTarget.id)) {
+          batch.update(doc(db, 'grades', archiveTarget.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'archive',
+          entityType: 'journal',
+          entityId: archiveTarget.id,
+          entityName: archiveTarget.label,
+        });
+        setActiveRowIds((prev) => {
+          const next = new Set(prev);
+          next.delete(archiveTarget.id);
+          return next;
+        });
+      }
+      setArchiveTarget(null);
+      setFeedback({ type: 'success', text: archiveTarget.label });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `test_submissions/${gradingSub.id}`);
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, archiveTarget.id))
+      );
+      throw new Error(t.errors.noPermission);
+    } finally {
+      setArchivingBusy(false);
     }
   };
 
+  const handleRestoreTest = async (tst: WeeklyTest) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'tests', tst.id), {
+        archived: false,
+        deletedAt: null,
+        deletedBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      const keySnap = await getDoc(doc(db, 'test_answer_keys', tst.id)).catch(() => null);
+      if (keySnap?.exists()) {
+        batch.update(doc(db, 'test_answer_keys', tst.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'test',
+        entityId: tst.id,
+        entityName: tst.title,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `tests/${tst.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const handleRestoreJournalEntry = async (entry: {
+    id: string;
+    studentName: string;
+    date: string;
+  }) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      const hasAtt = rawAttendanceDocs.some((a) => a.id === entry.id);
+      const hasGr = rawGradeDocs.some((g) => g.id === entry.id);
+      if (hasAtt) {
+        batch.update(doc(db, 'attendance', entry.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (hasGr) {
+        batch.update(doc(db, 'grades', entry.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'journal',
+        entityId: entry.id,
+        entityName: `${entry.studentName} (${entry.date})`,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `attendance/${entry.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const openGradingModal = (sub: TestSubmission) => {
+    const initial: Record<string, string> = {};
+    sub.answers.forEach((a) => {
+      if (a.writtenText !== undefined) {
+        initial[a.questionId] =
+          typeof a.pointsAwarded === 'number' ? String(a.pointsAwarded) : '';
+      }
+    });
+    setGradingModalError(null);
+    setManualPoints(initial);
+    setGradingSub(sub);
+  };
+
+  const handleSaveManualGrades = async () => {
+    if (!gradingSub || savingManualGrade) return;
+    setSavingManualGrade(true);
+    setGradingModalError(null);
+    setFeedback(null);
+    try {
+      const writtenScores: Record<string, number> = {};
+      gradingSub.answers.forEach((ans) => {
+        if (ans.writtenText !== undefined) {
+          const val = Number(manualPoints[ans.questionId] ?? ans.pointsAwarded ?? 0);
+          writtenScores[ans.questionId] = Number.isFinite(val) ? Math.max(0, val) : 0;
+        }
+      });
+      await callGradeWrittenSubmission({
+        submissionId: gradingSub.id,
+        writtenScores,
+      });
+      setGradingSub(null);
+      setFeedback({ type: 'success', text: t.teacher.saveGradeBtn });
+    } catch (err) {
+      const { message } = extractCloudFunctionError(err);
+      setGradingModalError(message || t.errors.unexpected);
+    } finally {
+      setSavingManualGrade(false);
+    }
+  };
+
+  const totalArchivedCount = archivedTests.length + archivedJournalEntries.length;
+
   const navItems: { id: TeacherTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'journal', label: 'Журнали электронӣ', icon: <BookOpenCheck className="w-4 h-4" /> },
-    { id: 'groups', label: 'Гурӯҳҳои ман', icon: <Layers className="w-4 h-4" /> },
-    { id: 'tests', label: 'Тестҳои ҳафтаина', icon: <FileText className="w-4 h-4" /> },
-    { id: 'reports', label: 'Ҳисоботҳо', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'journal', label: t.teacher.tabJournal, icon: <BookOpenCheck className="w-4 h-4" /> },
+    { id: 'groups', label: t.teacher.tabGroups, icon: <Layers className="w-4 h-4" /> },
+    { id: 'tests', label: t.teacher.tabTests, icon: <FileText className="w-4 h-4" /> },
+    { id: 'reports', label: t.teacher.tabReports, icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'archive', label: t.teacher.tabArchive, icon: <Archive className="w-4 h-4" /> },
   ];
 
-  const isExistingDate = existingAttendanceIds.size > 0;
+  const isExistingDate = activeRowIds.size > 0;
+  const gradingTest = useMemo(
+    () => (gradingSub ? rawTests.find((tst) => tst.id === gradingSub.testId) ?? null : null),
+    [gradingSub, rawTests]
+  );
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 pb-24 lg:pb-8 flex flex-col lg:flex-row gap-6">
       <aside className="hidden lg:flex lg:w-64 shrink-0 flex-col gap-2">
         <div className="p-4 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-2.5 mb-2">
           <div className="pb-2 border-b border-slate-100 dark:border-slate-800">
-            <HamkorLogo variant="auto" className="h-5" alt="HAMKOR" />
+            <HamkorLogo variant="auto" className="h-5" alt={t.brand.name} />
           </div>
           <div className="space-y-0.5">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Утоқи омӯзгор</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">{t.teacher.cabinetLabel}</div>
             <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
               {currentUser.fullName}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400">
-              {groups.length} гурӯҳ · {students.length} донишҷӯ
+              {groups.length} · {students.length} {t.teacher.groupsAndStudents}
             </div>
           </div>
         </div>
@@ -669,14 +1123,27 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`w-full min-h-[44px] flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
                 activeTab === item.id
                   ? 'bg-[#0943FF] text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-[#EEF4FF] hover:text-[#0132AB] dark:hover:bg-slate-800/80 dark:hover:text-white'
               }`}
             >
-              {item.icon}
-              <span>{item.label}</span>
+              <span className="inline-flex items-center gap-3">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              {item.id === 'archive' && totalArchivedCount > 0 && (
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-mono-tabular ${
+                    activeTab === item.id
+                      ? 'bg-white/20 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {totalArchivedCount}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -685,18 +1152,28 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
       <div className="flex-1 min-w-0 space-y-6">
         {feedback && (
           <div
-            className={`p-4 rounded-xl border text-sm flex items-start gap-3 ${
+            className={`p-4 rounded-xl border text-sm flex items-start justify-between gap-3 ${
               feedback.type === 'success'
                 ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
                 : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
             }`}
           >
-            {feedback.type === 'success' ? (
-              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-            ) : (
-              <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
-            )}
-            <span>{feedback.text}</span>
+            <div className="flex items-start gap-3">
+              {feedback.type === 'success' ? (
+                <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label={t.common.dismiss}
+              className="shrink-0 p-1 rounded-lg opacity-70 hover:opacity-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 
@@ -706,10 +1183,10 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Журнали электронӣ
+                  {t.teacher.journalTitle}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Қайди давомот, баҳо (0–100) ва шарҳ барои санаи интихобшуда
+                  {t.teacher.journalSubtitle}
                 </p>
               </div>
               <button
@@ -719,15 +1196,14 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                 className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] disabled:opacity-50 text-white text-sm font-semibold transition-colors whitespace-nowrap"
               >
                 <Save className="w-4 h-4" />
-                <span>{savingJournal ? 'Сабт шуда истодааст...' : 'Ҳамаро сабт кардан'}</span>
+                <span>{savingJournal ? t.teacher.savingJournal : t.teacher.saveAll}</span>
               </button>
             </div>
 
-            {/* Group & Date Selectors */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
               <div className="sm:col-span-7 space-y-1">
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Гурӯҳ
+                  {t.admin.groupLabel}
                 </label>
                 <select
                   value={selectedGroupId}
@@ -738,7 +1214,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                   className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                 >
                   {groups.length === 0 ? (
-                    <option value="">Гурӯҳ ёфт нашуд</option>
+                    <option value="">{t.admin.noGroupsFound}</option>
                   ) : (
                     groups.map((g) => (
                       <option key={g.id} value={g.id}>
@@ -751,7 +1227,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
               <div className="sm:col-span-5 space-y-1">
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Санаи дарс
+                  {t.teacher.lessonDate}
                 </label>
                 <div className="relative">
                   <Calendar className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -768,10 +1244,9 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               </div>
             </div>
 
-            {/* Quick Past Dates Switcher */}
             {recentDates.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Санаҳои сабтшуда:</span>
+                <span className="text-slate-500 dark:text-slate-400">{t.teacher.savedDates}</span>
                 {recentDates.map((d) => (
                   <button
                     key={d}
@@ -790,20 +1265,19 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                   </button>
                 ))}
                 <span className="ml-auto text-xs text-slate-500 dark:text-slate-400">
-                  {isExistingDate ? 'Ҳолати таҳрири сабти мавҷуда' : 'Сабти дарси нав'}
+                  {isExistingDate ? t.teacher.editingExistingRecord : t.teacher.newLessonRecord}
                 </span>
               </div>
             )}
 
-            {/* Students Attendance & Grades Table / Mobile Cards */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
               {loadingJournal ? (
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Боркунии журнали санаи {journalDate}...
+                  {t.common.loading} ({journalDate})
                 </div>
               ) : groupStudents.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Дар ин гурӯҳ донишҷӯ нест.
+                  {t.teacher.noStudentsInGroup}
                 </div>
               ) : (
                 <>
@@ -812,10 +1286,11 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     <table className="w-full text-left text-sm">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                          <th className="py-3 px-4 font-medium">Донишҷӯ</th>
-                          <th className="py-3 px-4 font-medium">Давомот</th>
-                          <th className="py-3 px-4 font-medium w-32">Баҳо (0–100)</th>
-                          <th className="py-3 px-4 font-medium">Шарҳ (ихтиёрӣ)</th>
+                          <th className="py-3 px-4 font-medium">{t.roles.student}</th>
+                          <th className="py-3 px-4 font-medium">{t.teacher.attendanceCol}</th>
+                          <th className="py-3 px-4 font-medium w-32">{t.teacher.gradeCol}</th>
+                          <th className="py-3 px-4 font-medium">{t.teacher.commentCol}</th>
+                          <th className="py-3 px-4 text-right font-medium w-16">{t.common.actions}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -825,6 +1300,9 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                             score: '',
                             comment: '',
                           };
+                          const docId = `${selectedGroupId}_${st.id}_${journalDate}`;
+                          const hasSavedRow = activeRowIds.has(docId);
+
                           return (
                             <tr key={st.id}>
                               <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
@@ -852,7 +1330,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                           : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                                       }`}
                                     >
-                                      {ATTENDANCE_LABELS_TG[status]}
+                                      {t.attendance[status]}
                                     </button>
                                   ))}
                                 </div>
@@ -877,7 +1355,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                 <input
                                   type="text"
                                   maxLength={BLUEPRINT_LIMITS.NOTE_MAX}
-                                  placeholder="Шарҳи омӯзгор..."
+                                  placeholder={t.teacher.commentPlaceholder}
                                   value={row.comment}
                                   onChange={(e) =>
                                     setJournalDraft((prev) => ({
@@ -887,6 +1365,25 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                   }
                                   className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                                 />
+                              </td>
+                              <td className="py-3.5 px-4 text-right">
+                                {hasSavedRow && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setArchiveTarget({
+                                        kind: 'journal',
+                                        id: docId,
+                                        label: `${st.fullName} · ${journalDate}`,
+                                      })
+                                    }
+                                    title={t.teacher.deleteDayEntry}
+                                    aria-label={t.teacher.deleteDayEntry}
+                                    className="p-2 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
                               </td>
                             </tr>
                           );
@@ -903,10 +1400,30 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                         score: '',
                         comment: '',
                       };
+                      const docId = `${selectedGroupId}_${st.id}_${journalDate}`;
+                      const hasSavedRow = activeRowIds.has(docId);
                       return (
                         <div key={st.id} className="p-4 space-y-3">
-                          <div className="font-semibold text-sm text-slate-900 dark:text-white">
-                            {st.fullName}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-sm text-slate-900 dark:text-white">
+                              {st.fullName}
+                            </span>
+                            {hasSavedRow && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setArchiveTarget({
+                                    kind: 'journal',
+                                    id: docId,
+                                    label: `${st.fullName} · ${journalDate}`,
+                                  })
+                                }
+                                aria-label={t.teacher.deleteDayEntry}
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-red-600"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                           <div className="grid grid-cols-3 gap-2">
                             {(['present', 'late', 'absent'] as const).map((status) => (
@@ -929,7 +1446,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                     : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                                 }`}
                               >
-                                {ATTENDANCE_LABELS_TG[status]}
+                                {t.attendance[status]}
                               </button>
                             ))}
                           </div>
@@ -938,7 +1455,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                               type="number"
                               min={0}
                               max={100}
-                              placeholder="Баҳо (0–100)"
+                              placeholder={t.teacher.gradeCol}
                               value={row.score}
                               onChange={(e) =>
                                 setJournalDraft((prev) => ({
@@ -951,7 +1468,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                             <input
                               type="text"
                               maxLength={BLUEPRINT_LIMITS.NOTE_MAX}
-                              placeholder="Шарҳ (ихтиёрӣ)..."
+                              placeholder={t.teacher.commentCol}
                               value={row.comment}
                               onChange={(e) =>
                                 setJournalDraft((prev) => ({
@@ -977,16 +1494,16 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
           <div className="space-y-6">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                Гурӯҳҳо ва донишҷӯёни ман
+                {t.teacher.myGroupsTitle}
               </h1>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Шумо танҳо гурӯҳҳо ва донишҷӯёни худро мебинед
+                {t.teacher.myGroupsSubtitle}
               </p>
             </div>
 
             {groups.length === 0 ? (
               <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500">
-                Ҳанӯз ба шумо гурӯҳ вобаста карда нашудааст.
+                {t.teacher.noGroupsAssigned}
               </div>
             ) : (
               <div className="space-y-4">
@@ -1007,7 +1524,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                           </p>
                         </div>
                         <span className="text-xs font-mono-tabular font-semibold text-[#0943FF] dark:text-[#60A5FA]">
-                          {list.length} донишҷӯ
+                          {list.length} {t.admin.totalCount}
                         </span>
                       </div>
 
@@ -1022,7 +1539,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                 {st.fullName}
                               </span>
                               <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                                {st.phone}
+                                {st.phone || st.email}
                               </span>
                             </div>
                           ))}
@@ -1042,10 +1559,10 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Тестҳои ҳафтаина
+                  {t.teacher.weeklyTestsTitle}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Сохтани тестҳои интихобӣ ва хаттӣ, санҷиши натиҷаҳо
+                  {t.teacher.weeklyTestsSubtitle}
                 </p>
               </div>
               <button
@@ -1055,43 +1572,43 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                 className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] disabled:opacity-50 text-white text-sm font-semibold whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
-                <span>Эҷоди тести нав</span>
+                <span>{t.teacher.createTestBtn}</span>
               </button>
             </div>
 
             {sortedTests.length === 0 ? (
               <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500 dark:text-slate-400">
-                Ҳанӯз ягон тест эҷод карда нашудааст. Барои оғоз «Эҷоди тести нав»-ро пахш кунед.
+                {t.teacher.noTestsYet}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {sortedTests.map((t) => {
-                  const isPublished = t.isPublished && (!t.status || t.status === 'published');
+                {sortedTests.map((tst) => {
+                  const isPublished = tst.isPublished && (!tst.status || tst.status === 'published');
                   const statusLabel = isPublished
-                    ? 'Нашршуда'
-                    : t.status === 'unpublished'
-                    ? 'Пинҳон'
-                    : 'Сиёҳнавис';
+                    ? t.teacher.statusPublished
+                    : tst.status === 'unpublished'
+                    ? t.teacher.statusHidden
+                    : t.teacher.statusDraft;
                   const statusBadgeClass = isPublished
                     ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900'
-                    : t.status === 'unpublished'
+                    : tst.status === 'unpublished'
                     ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-900'
                     : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
                   const grpName =
-                    t.groupId === 'all'
-                      ? 'Ҳамаи гурӯҳҳои курс'
-                      : groups.find((g) => g.id === t.groupId)?.name ?? t.groupId;
-                  const pubDate = formatDateLabel(t.publishedAt ?? t.createdAt);
+                    tst.groupId === 'all'
+                      ? t.teacher.allCourseGroups
+                      : groups.find((g) => g.id === tst.groupId)?.name ?? tst.groupId;
+                  const pubDate = formatDateLabel(tst.publishedAt ?? tst.createdAt);
 
                   return (
                     <div
-                      key={t.id}
+                      key={tst.id}
                       className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 flex flex-col justify-between gap-4"
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
                           <span className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA]">
-                            {t.course} · {grpName}
+                            {tst.course} · {grpName}
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold shrink-0 ${statusBadgeClass}`}
@@ -1100,40 +1617,77 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                           </span>
                         </div>
                         <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                          {t.title}
+                          {tst.title}
                         </h3>
-                        {t.description && (
+                        {tst.description && (
                           <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
-                            {t.description}
+                            {tst.description}
                           </p>
                         )}
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                          <span>{t.questions.length} савол · {t.durationMinutes} дақ</span>
-                          {pubDate && <span>Сана: {pubDate}</span>}
-                          {t.dueDate && <span>Мӯҳлат: {t.dueDate}</span>}
+                          <span>
+                            {tst.questions.length} {t.teacher.questionsCount} · {tst.durationMinutes}{' '}
+                            {t.teacher.minutesShort}
+                          </span>
+                          {pubDate && (
+                            <span>
+                              {t.teacher.dateLabel} {pubDate}
+                            </span>
+                          )}
+                          {tst.dueDate && (
+                            <span>
+                              {t.teacher.dueDateLabel} {tst.dueDate}
+                            </span>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-end pt-3 border-t border-slate-100 dark:border-slate-800">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={loadingEditTest}
+                            onClick={() => openEditTestModal(tst)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>{t.teacher.editTestBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setArchiveTarget({
+                                kind: 'test',
+                                id: tst.id,
+                                label: tst.title,
+                              })
+                            }
+                            aria-label={t.common.delete}
+                            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-900"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
                         {isPublished ? (
                           <button
                             type="button"
-                            disabled={togglingTestId === t.id}
-                            onClick={() => handleTogglePublishTest(t, false)}
-                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                            disabled={togglingTestId === tst.id}
+                            onClick={() => handleTogglePublishTest(tst, false)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                           >
                             <EyeOff className="w-3.5 h-3.5" />
-                            <span>{togglingTestId === t.id ? 'Навсозӣ...' : 'Аз нашр гирифтан'}</span>
+                            <span>{togglingTestId === tst.id ? t.teacher.updating : t.teacher.unpublishBtn}</span>
                           </button>
                         ) : (
                           <button
                             type="button"
-                            disabled={togglingTestId === t.id}
-                            onClick={() => handleTogglePublishTest(t, true)}
-                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-semibold disabled:opacity-50"
+                            disabled={togglingTestId === tst.id}
+                            onClick={() => handleTogglePublishTest(tst, true)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-semibold disabled:opacity-50"
                           >
                             <Send className="w-3.5 h-3.5" />
-                            <span>{togglingTestId === t.id ? 'Нашр...' : 'Нашр кардан'}</span>
+                            <span>{togglingTestId === tst.id ? t.teacher.publishing : t.teacher.publishBtn}</span>
                           </button>
                         )}
                       </div>
@@ -1145,45 +1699,85 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
             {submissions.length > 0 && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-4">
-                <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Супоришҳои донишҷӯён
-                </h2>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {submissions.map((sub) => (
-                    <div
-                      key={sub.id}
-                      className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
-                    >
-                      <div>
-                        <div className="font-medium text-slate-900 dark:text-white">
-                          {sub.studentName}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {sub.testTitle}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono-tabular font-semibold text-slate-900 dark:text-white">
-                          {sub.totalScore}/{sub.maxScore} ({sub.percentage}%)
-                        </span>
-                        {sub.status === 'pending_review' && (
-                          <button
-                            type="button"
-                            onClick={() => setGradingSub(sub)}
-                            className="px-3 py-1.5 rounded-lg bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-medium transition-colors"
-                          >
-                            Баҳогузорӣ
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    {t.teacher.submissionsTitle} ({filteredSubmissions.length})
+                  </h2>
+                  <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
+                    {(
+                      [
+                        { id: 'all', label: t.teacher.allSubmissionsFilter },
+                        { id: 'pending_review', label: t.teacher.pendingReviewFilter },
+                        { id: 'graded', label: t.teacher.gradedFilter },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setSubmissionFilter(tab.id)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
+                          submissionFilter === tab.id
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
+                {filteredSubmissions.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {t.teacher.noSubmissionsMatch}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredSubmissions.map((sub) => (
+                      <div
+                        key={sub.id}
+                        className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
+                      >
+                        <div>
+                          <div className="font-medium text-slate-900 dark:text-white">
+                            {sub.studentName}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {sub.testTitle}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono-tabular font-semibold text-slate-900 dark:text-white">
+                            {sub.totalScore}/{sub.maxScore} ({sub.percentage}%)
+                          </span>
+                          {sub.status === 'pending_review' ? (
+                            <button
+                              type="button"
+                              onClick={() => openGradingModal(sub)}
+                              className="px-3 py-1.5 rounded-lg bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-medium transition-colors"
+                            >
+                              {t.teacher.checkWrittenBtn}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openGradingModal(sub)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium transition-colors"
+                            >
+                              {t.teacher.viewSubmissionBtn}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
-        {/* TAB 4: REPORTS & EXPORT (TEACHER OWN GROUPS ONLY) */}
+
+        {/* TAB 4: REPORTS & EXPORT */}
         {activeTab === 'reports' && (
           <ReportsWorkspace
             role="teacher"
@@ -1195,38 +1789,133 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             submissions={submissions}
           />
         )}
+
+        {/* TAB 5: TEACHER ARCHIVE */}
+        {activeTab === 'archive' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                {t.teacher.archiveTitle}
+              </h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {t.teacher.archiveSubtitle}
+              </p>
+            </div>
+
+            {totalArchivedCount === 0 ? (
+              <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500 dark:text-slate-400">
+                {t.teacher.archiveEmpty}
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {archivedTests.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryTests} ({archivedTests.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedTests.map((tst) => (
+                        <div
+                          key={tst.id}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
+                        >
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              {tst.title}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
+                              {tst.course} · {daysRemainingUntilPurge(tst.deletedAt)} {t.common.daysLeft}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRestoreTest(tst)}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100"
+                          >
+                            <ArchiveRestore className="w-3.5 h-3.5" />
+                            <span>{t.common.restore}</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {archivedJournalEntries.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryJournal} ({archivedJournalEntries.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedJournalEntries.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
+                        >
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              {entry.studentName}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
+                              {entry.date}
+                              {entry.status ? ` · ${t.attendance[entry.status]}` : ''}
+                              {typeof entry.score === 'number' ? ` · ${entry.score}/100` : ''} ·{' '}
+                              {daysRemainingUntilPurge(entry.deletedAt)} {t.common.daysLeft}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRestoreJournalEntry(entry)}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100"
+                          >
+                            <ArchiveRestore className="w-3.5 h-3.5" />
+                            <span>{t.common.restore}</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 h-16">
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 h-16">
         {navItems.map((item) => (
           <button
             key={item.id}
             type="button"
             onClick={() => setActiveTab(item.id)}
-            className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium ${
+            className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium px-1 ${
               activeTab === item.id
                 ? 'text-[#0943FF] dark:text-[#60A5FA] font-semibold'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             {item.icon}
-            <span className="truncate max-w-[72px]">{item.label}</span>
+            <span className="truncate max-w-[66px]">{item.label}</span>
           </button>
         ))}
       </nav>
 
-      {/* Modal: Create Weekly Test */}
+      {/* Modal: Create / Edit Weekly Test */}
       {testModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
           <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between gap-4">
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Эҷоди тести ҳафтаина
+                {editingTest ? t.teacher.editTestModalTitle : t.teacher.createTestModalTitle}
               </h3>
               <button
                 type="button"
-                onClick={() => setTestModalOpen(false)}
+                onClick={() => {
+                  setTestModalOpen(false);
+                  setEditingTest(null);
+                }}
+                aria-label={t.common.close}
                 className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400"
               >
                 <X className="w-5 h-5" />
@@ -1235,7 +1924,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                handleSaveOrPublishTest(true);
+                void handleSaveOrPublishTest(editingTest ? 'keep' : 'publish');
               }}
               className="space-y-4"
             >
@@ -1249,7 +1938,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2 space-y-1">
                   <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Номи тест
+                    {t.teacher.testTitleLabel}
                   </label>
                   <input
                     type="text"
@@ -1257,13 +1946,12 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     maxLength={BLUEPRINT_LIMITS.TITLE_MAX}
                     value={testTitle}
                     onChange={(e) => setTestTitle(e.target.value)}
-                    placeholder="Санҷиши ҳафтаи 2"
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Вақт (дақиқа)
+                    {t.teacher.durationLabel}
                   </label>
                   <input
                     type="number"
@@ -1271,29 +1959,28 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     max={180}
                     value={testDuration}
                     onChange={(e) => setTestDuration(Number(e.target.value))}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
 
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                  Тавсифи тест (ихтиёрӣ)
+                  {t.teacher.testDescLabel}
                 </label>
                 <textarea
                   rows={2}
                   maxLength={BLUEPRINT_LIMITS.DESCRIPTION_MAX}
                   value={testDescription}
                   onChange={(e) => setTestDescription(e.target.value)}
-                  placeholder="Мавзӯъҳо ва дастур барои донишҷӯён..."
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Гурӯҳ
+                    {t.teacher.targetGroupLabel}
                   </label>
                   <select
                     value={testGroupId}
@@ -1305,26 +1992,26 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                         if (matched) setTestCourse(matched.course);
                       }
                     }}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                   >
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name} ({g.course})
                       </option>
                     ))}
-                    <option value="all">Ҳамаи гурӯҳҳои курс</option>
+                    <option value="all">{t.teacher.allCourseGroups}</option>
                   </select>
                 </div>
 
                 {testGroupId === 'all' && (
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                      Курс
+                      {t.admin.courseLabel}
                     </label>
                     <select
                       value={testCourse}
                       onChange={(e) => setTestCourse(e.target.value)}
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                     >
                       {teacherCourses.map((c) => (
                         <option key={c} value={c}>
@@ -1337,13 +2024,13 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
 
                 <div className={testGroupId === 'all' ? 'sm:col-span-2 space-y-1' : 'space-y-1'}>
                   <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Мӯҳлати супоридан (ихтиёрӣ)
+                    {t.teacher.dueDateInputLabel}
                   </label>
                   <input
                     type="date"
                     value={testDueDate}
                     onChange={(e) => setTestDueDate(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
@@ -1356,25 +2043,28 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                        Саволи {qIdx + 1}
+                        {t.teacher.questionLabel} {qIdx + 1}
                       </span>
                       <div className="flex items-center gap-2">
-                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-                          <span>Хол:</span>
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span>{t.teacher.pointsLabel}:</span>
                           <input
                             type="number"
                             min={1}
                             max={100}
-                            value={dq.points}
+                            value={dq.points || ''}
                             onChange={(e) => {
-                              const val = Number(e.target.value);
+                              const raw = e.target.value;
+                              const val = raw === '' ? 0 : Number(raw);
                               setDraftQuestions((prev) =>
                                 prev.map((item, idx) =>
-                                  idx === qIdx ? { ...item, points: val } : item
+                                  idx === qIdx
+                                    ? { ...item, points: Number.isNaN(val) ? 0 : val }
+                                    : item
                                 )
                               );
                             }}
-                            className="w-16 min-h-[30px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono-tabular"
+                            className="w-16 min-h-[30px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
                           />
                         </label>
                         <select
@@ -1387,10 +2077,10 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                               )
                             );
                           }}
-                          className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                         >
-                          <option value="mcq">Интихобӣ (Автоматӣ)</option>
-                          <option value="written">Хаттӣ (Дастӣ)</option>
+                          <option value="mcq">{t.teacher.typeMcq}</option>
+                          <option value="written">{t.teacher.typeWritten}</option>
                         </select>
                         {draftQuestions.length > 1 && (
                           <button
@@ -1398,7 +2088,8 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                             onClick={() =>
                               setDraftQuestions((prev) => prev.filter((_, idx) => idx !== qIdx))
                             }
-                            aria-label={`Ҳазфи саволи ${qIdx + 1}`}
+                            aria-label={t.teacher.deleteQuestionBtn}
+                            title={t.teacher.deleteQuestionBtn}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-red-600"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1409,7 +2100,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     <input
                       type="text"
                       required
-                      placeholder="Матни саволро ворид кунед..."
+                      placeholder={t.teacher.questionPromptPlaceholder}
                       value={dq.prompt}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -1419,7 +2110,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                           )
                         );
                       }}
-                      className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                     />
 
                     {dq.type === 'mcq' ? (
@@ -1441,7 +2132,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                             <input
                               type="text"
                               required
-                              placeholder={`Вариант ${oIdx + 1}`}
+                              placeholder={`${t.teacher.optionPlaceholder} ${oIdx + 1}`}
                               value={opt}
                               onChange={(e) => {
                                 const val = e.target.value;
@@ -1456,7 +2147,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                                   })
                                 );
                               }}
-                              className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                              className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                             />
                           </div>
                         ))}
@@ -1464,7 +2155,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     ) : (
                       <input
                         type="text"
-                        placeholder="Ҷавоби намунавӣ барои роҳнамои омӯзгор (ихтиёрӣ)"
+                        placeholder={t.teacher.sampleAnswerPlaceholder}
                         value={dq.sampleAnswer}
                         onChange={(e) => {
                           const val = e.target.value;
@@ -1474,7 +2165,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                             )
                           );
                         }}
-                        className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                       />
                     )}
                   </div>
@@ -1488,7 +2179,7 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
                     }
                     className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    + Иловаи саволи дигар
+                    + {t.teacher.addQuestionBtn}
                   </button>
                 )}
               </div>
@@ -1496,88 +2187,203 @@ export function TeacherPanel({ currentUser, center }: TeacherPanelProps) {
               <div className="flex flex-wrap justify-end gap-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={() => setTestModalOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
-                >
-                  Бекор кардан
-                </button>
-                <button
-                  type="button"
                   disabled={savingTest}
-                  onClick={() => handleSaveOrPublishTest(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-[#0943FF]/40 dark:border-slate-600 text-[#0132AB] dark:text-slate-200 hover:bg-[#EEF4FF] dark:hover:bg-slate-800 text-sm font-semibold disabled:opacity-50"
+                  onClick={() => {
+                    setTestModalOpen(false);
+                    setEditingTest(null);
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
                 >
-                  {savingTest ? 'Сабт...' : 'Сиёҳнавис сабт'}
+                  {t.common.cancel}
                 </button>
-                <button
-                  type="submit"
-                  disabled={savingTest}
-                  className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-50"
-                >
-                  <Send className="w-4 h-4" />
-                  <span>{savingTest ? 'Нашр...' : 'Нашр кардан'}</span>
-                </button>
+                {!editingTest ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={savingTest}
+                      onClick={() => handleSaveOrPublishTest('draft')}
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-[#0943FF]/40 dark:border-slate-600 text-[#0132AB] dark:text-slate-200 hover:bg-[#EEF4FF] dark:hover:bg-slate-800 text-sm font-semibold disabled:opacity-50"
+                    >
+                      {savingTest ? t.admin.saving : t.teacher.saveDraftBtn}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingTest}
+                      className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-50"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>{savingTest ? t.teacher.publishing : t.teacher.saveAndPublishBtn}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="submit"
+                      disabled={savingTest}
+                      className={`min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-semibold disabled:opacity-50 ${
+                        !editingTest.isPublished || editingTest.status !== 'published'
+                          ? 'border border-[#0943FF]/40 dark:border-slate-600 text-[#0132AB] dark:text-slate-200 hover:bg-[#EEF4FF] dark:hover:bg-slate-800'
+                          : 'bg-[#0943FF] hover:bg-[#0132AB] text-white'
+                      }`}
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>{savingTest ? t.admin.saving : t.teacher.updateTestBtn}</span>
+                    </button>
+                    {(!editingTest.isPublished || editingTest.status !== 'published') && (
+                      <button
+                        type="button"
+                        disabled={savingTest}
+                        onClick={() => handleSaveOrPublishTest('publish')}
+                        className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-50"
+                      >
+                        <Send className="w-4 h-4" />
+                        <span>{savingTest ? t.teacher.publishing : t.teacher.publishBtn}</span>
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Modal: Manual Grade Written Answers */}
+      {/* Modal: Manual Grade Written Answers / View Submission Details */}
       {gradingSub && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              Санҷиши ҷавобҳои хаттӣ — {gradingSub.studentName}
-            </h3>
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                  {gradingSub.status === 'pending_review'
+                    ? t.teacher.writtenGradeModalTitle
+                    : t.teacher.submissionDetailsTitle}{' '}
+                  — {gradingSub.studentName}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {gradingSub.testTitle} · {gradingSub.totalScore}/{gradingSub.maxScore} (
+                  {gradingSub.percentage}%)
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingManualGrade}
+                onClick={() => setGradingSub(null)}
+                aria-label={t.common.close}
+                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {gradingModalError && (
+              <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                <span>{gradingModalError}</span>
+              </div>
+            )}
             <div className="space-y-3">
-              {gradingSub.answers
-                .filter((a) => a.writtenText !== undefined)
-                .map((ans) => (
+              {gradingSub.answers.map((ans, idx) => {
+                const qObj = gradingTest?.questions.find((q) => q.id === ans.questionId);
+                const isWritten = ans.writtenText !== undefined;
+                return (
                   <div
                     key={ans.questionId}
                     className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2"
                   >
-                    <div className="text-xs text-slate-500">Савол: {ans.questionId}</div>
-                    <div className="text-sm text-slate-900 dark:text-white">
-                      {ans.writtenText || '(Бе ҷавоб)'}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        {idx + 1}. {qObj ? qObj.prompt : `${t.teacher.questionIdLabel} ${ans.questionId}`}
+                        {qObj ? ` (${qObj.points} ${t.student.pointsSuffix})` : ''}
+                      </div>
+                      {typeof ans.pointsAwarded === 'number' && (
+                        <span className="text-xs font-mono-tabular font-semibold text-[#0943FF] dark:text-[#60A5FA] shrink-0">
+                          {ans.pointsAwarded} {t.student.pointsSuffix}
+                        </span>
+                      )}
                     </div>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      placeholder="Хол"
-                      value={manualPoints[ans.questionId] ?? ''}
-                      onChange={(e) =>
-                        setManualPoints((prev) => ({
-                          ...prev,
-                          [ans.questionId]: e.target.value,
-                        }))
-                      }
-                      className="w-28 min-h-[38px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-mono-tabular"
-                    />
+                    {isWritten ? (
+                      <>
+                        <div className="text-sm text-slate-900 dark:text-white">
+                          {ans.writtenText || t.teacher.noAnswerProvided}
+                        </div>
+                        <input
+                          type="number"
+                          min={0}
+                          max={qObj?.points ?? 100}
+                          placeholder={t.teacher.pointsInputPlaceholder}
+                          value={manualPoints[ans.questionId] ?? ''}
+                          onChange={(e) =>
+                            setManualPoints((prev) => ({
+                              ...prev,
+                              [ans.questionId]: e.target.value,
+                            }))
+                          }
+                          className="w-28 min-h-[38px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono-tabular text-slate-900 dark:text-slate-100"
+                        />
+                      </>
+                    ) : (
+                      <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                        <div>
+                          {t.student.yourAnswer}:{' '}
+                          <span
+                            className={`font-medium ${
+                              ans.isCorrect === true
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : ans.isCorrect === false
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {typeof ans.selectedIndex === 'number' && qObj?.options?.[ans.selectedIndex]
+                              ? qObj.options[ans.selectedIndex]
+                              : t.student.notSelected}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ))}
+                );
+              })}
             </div>
             <div className="flex justify-end gap-3">
               <button
                 type="button"
+                disabled={savingManualGrade}
                 onClick={() => setGradingSub(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm"
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm text-slate-700 dark:text-slate-300"
               >
-                Бекор кардан
+                {gradingSub.answers.some((a) => a.writtenText !== undefined)
+                  ? t.common.cancel
+                  : t.common.close}
               </button>
-              <button
-                type="button"
-                onClick={handleSaveManualGrades}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0943FF] text-white text-sm font-semibold"
-              >
-                Сабти баҳо
-              </button>
+              {gradingSub.answers.some((a) => a.writtenText !== undefined) && (
+                <button
+                  type="button"
+                  disabled={savingManualGrade}
+                  onClick={handleSaveManualGrades}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-50"
+                >
+                  {savingManualGrade ? t.admin.saving : t.teacher.saveGradeBtn}
+                </button>
+              )}
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmArchiveModal
+        isOpen={Boolean(archiveTarget)}
+        title={t.admin.deleteConfirmTitle}
+        description={
+          archiveTarget?.kind === 'journal'
+            ? t.teacher.deleteEntryConfirm
+            : t.admin.deleteConfirmObjectDesc
+        }
+        entityName={archiveTarget?.label ?? ''}
+        busy={archivingBusy}
+        onCancel={() => setArchiveTarget(null)}
+        onConfirm={handleConfirmArchive}
+      />
     </div>
   );
 }

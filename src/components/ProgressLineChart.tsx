@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { GradeRecord } from '../types';
+import { useTranslation } from '../i18n/LanguageContext';
 
 interface ProgressLineChartProps {
   grades: GradeRecord[];
 }
 
 export function ProgressLineChart({ grades }: ProgressLineChartProps) {
+  const { t } = useTranslation();
   const sorted = [...grades].sort((a, b) => a.date.localeCompare(b.date));
   const [activeIdx, setActiveIdx] = useState<number | null>(
     sorted.length > 0 ? sorted.length - 1 : null
@@ -14,7 +16,7 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
   if (sorted.length === 0) {
     return (
       <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-        Барои сохтани графикаи пешрафт ҳанӯз баҳо сабт нашудааст.
+        {t.reports.noProgressData}
       </div>
     );
   }
@@ -59,7 +61,7 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
           viewBox={`0 0 ${width} ${height}`}
           className="w-full min-w-[360px] h-auto select-none"
           role="img"
-          aria-label="Графикаи пешрафти баҳоҳо аз рӯи сана"
+          aria-label={t.reports.progressChartTitle}
         >
           <defs>
             <linearGradient id="caProgressFill" x1="0" y1="0" x2="0" y2="1">
@@ -68,7 +70,6 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
             </linearGradient>
           </defs>
 
-          {/* Horizontal grid lines */}
           {yTicks.map((tick) => {
             const y = padTop + plotH - (tick / 100) * plotH;
             return (
@@ -94,10 +95,8 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
             );
           })}
 
-          {/* Area under line */}
           {points.length > 1 && <path d={areaPath} fill="url(#caProgressFill)" />}
 
-          {/* Connecting line */}
           {points.length > 1 && (
             <polyline
               fill="none"
@@ -109,10 +108,9 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
             />
           )}
 
-          {/* Data nodes + X labels */}
           {points.map((p, idx) => {
             const isSelected = selectedPoint.grade.id === p.grade.id;
-            const shortDate = p.grade.date.slice(5); // MM-DD
+            const shortDate = p.grade.date.slice(5);
             return (
               <g
                 key={p.grade.id}
@@ -120,12 +118,7 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
                 onClick={() => setActiveIdx(idx)}
                 onMouseEnter={() => setActiveIdx(idx)}
               >
-                <circle
-                  cx={p.x}
-                  cy={p.y}
-                  r={14}
-                  fill="transparent"
-                />
+                <circle cx={p.x} cy={p.y} r={14} fill="transparent" />
                 <circle
                   cx={p.x}
                   cy={p.y}
@@ -151,7 +144,6 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
         </svg>
       </div>
 
-      {/* Selected Point Summary Bar */}
       {selectedPoint && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 text-xs">
           <div className="flex items-center gap-2.5">
@@ -164,7 +156,7 @@ export function ProgressLineChart({ grades }: ProgressLineChartProps) {
             </span>
           </div>
           <span className="text-slate-600 dark:text-slate-400 truncate max-w-full">
-            {selectedPoint.grade.comment || 'Бе шарҳи иловагӣ'}
+            {selectedPoint.grade.comment || t.reports.noComment}
           </span>
         </div>
       )}

@@ -1,3 +1,5 @@
+import { useTranslation } from '../i18n/LanguageContext';
+
 interface CourseStat {
   course: string;
   count: number;
@@ -8,12 +10,13 @@ interface CourseChartProps {
 }
 
 export function CourseChart({ data }: CourseChartProps) {
+  const { t } = useTranslation();
   const maxCount = Math.max(1, ...data.map((d) => d.count));
 
   if (data.length === 0) {
     return (
       <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-        Маълумот барои намоиши диаграмма мавҷуд нест.
+        {t.reports.noChartData}
       </div>
     );
   }
@@ -34,7 +37,7 @@ export function CourseChart({ data }: CourseChartProps) {
                   {item.course}
                 </span>
                 <span className="font-mono-tabular text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
-                  {item.count} донишҷӯ
+                  {item.count} {t.superAdmin.studentsCount}
                 </span>
               </div>
               <div className="h-3 w-full rounded-md bg-slate-100 dark:bg-slate-800 overflow-hidden">

@@ -1,72 +1,52 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
   getDoc,
   onSnapshot,
   query,
-  serverTimestamp,
-  setDoc,
   where,
 } from 'firebase/firestore';
 import {
-  User,
-  FileCheck2,
-  Clock,
+  AlertCircle,
   ArrowRight,
-  CheckCircle2,
-  XCircle,
   BarChart3,
   Calendar,
-  AlertCircle,
+  CheckCircle2,
+  Clock,
+  FileCheck2,
+  User,
+  X,
+  XCircle,
 } from 'lucide-react';
-import { buildFirestoreErrorInfo, db, OperationType, handleFirestoreError } from '../firebase';
 import {
-  ATTENDANCE_LABELS_TG,
+  buildFirestoreErrorInfo,
+  db,
+  OperationType,
+} from '../firebase';
+import {
   AttendanceRecord,
   Center,
   GradeRecord,
   Student,
   SubmissionAnswerItem,
-  TestAnswerKey,
   TestSubmission,
   UserAccount,
   WeeklyTest,
 } from '../types';
+import { useTranslation } from '../i18n/LanguageContext';
+import {
+  callSubmitAndGradeTest,
+  extractCloudFunctionError,
+} from '../services/cloudFunctions';
+import { formatTimestampLocalDate, toTimestampMillis } from '../utils/date';
+import { HamkorLogo } from './HamkorLogo';
 import { ProgressLineChart } from './ProgressLineChart';
 import { ReportsWorkspace } from './ReportsWorkspace';
-import { HamkorLogo } from './HamkorLogo';
-
-function toTimestampMillis(ts: unknown): number {
-  if (!ts) return 0;
-  if (
-    typeof ts === 'object' &&
-    ts !== null &&
-    'toMillis' in ts &&
-    typeof (ts as { toMillis: unknown }).toMillis === 'function'
-  ) {
-    return (ts as { toMillis: () => number }).toMillis();
-  }
-  if (
-    typeof ts === 'object' &&
-    ts !== null &&
-    'seconds' in ts &&
-    typeof (ts as { seconds: unknown }).seconds === 'number'
-  ) {
-    return (ts as { seconds: number }).seconds * 1000;
-  }
-  if (ts instanceof Date) return ts.getTime();
-  if (typeof ts === 'string' || typeof ts === 'number') {
-    const parsed = new Date(ts).getTime();
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
-}
 
 function formatDateLabel(ts: unknown): string {
-  const ms = toTimestampMillis(ts);
-  if (!ms) return '';
-  return new Date(ms).toISOString().slice(0, 10);
+  const formatted = formatTimestampLocalDate(ts);
+  return formatted === '—' ? '' : formatted;
 }
 
 type StudentTab = 'cabinet' | 'tests' | 'report';
@@ -77,14 +57,16 @@ interface StudentPanelProps {
 }
 
 export function StudentPanel({ currentUser, center }: StudentPanelProps) {
+  const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<StudentTab>('cabinet');
   const [studentProfile, setStudentProfile] = useState<Student | null>(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
-  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
-  const [gradeRecords, setGradeRecords] = useState<GradeRecord[]>([]);
-  const [tests, setTests] = useState<WeeklyTest[]>([]);
-  const [submissions, setSubmissions] = useState<TestSubmission[]>([]);
+  const [rawAttendance, setRawAttendance] = useState<AttendanceRecord[]>([]);
+  const [rawGrades, setRawGrades] = useState<GradeRecord[]>([]);
+  const [rawTests, setRawTests] = useState<WeeklyTest[]>([]);
+  const [rawSubmissions, setRawSubmissions] = useState<TestSubmission[]>([]);
   const [testSubmitError, setTestSubmitError] = useState<string | null>(null);
+  const [testSubmitSuccess, setTestSubmitSuccess] = useState<string | null>(null);
 
   // Active test taking state
   const [takingTest, setTakingTest] = useState<WeeklyTest | null>(null);
@@ -93,11 +75,14 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
   const [writtenAnswers, setWrittenAnswers] = useState<Record<string, string>>({});
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [submittingTest, setSubmittingTest] = useState(false);
+  const [confirmExitTest, setConfirmExitTest] = useState(false);
+  const autoSubmittedRef = useRef(false);
+  const testDeadlineMsRef = useRef<number>(0);
+  const latestSubmitRef = useRef<() => Promise<void>>(async () => {});
 
-  // Post-submission review state
+  // Post-submission review state (uses graded answers from test_submissions only; never reads test_answer_keys)
   const [reviewSubmission, setReviewSubmission] = useState<TestSubmission | null>(null);
   const [reviewTest, setReviewTest] = useState<WeeklyTest | null>(null);
-  const [reviewKey, setReviewKey] = useState<TestAnswerKey | null>(null);
 
   useEffect(() => {
     const unsubStudent = onSnapshot(
@@ -107,8 +92,11 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
         where('uid', '==', currentUser.uid)
       ),
       async (snap) => {
-        if (!snap.empty) {
-          setStudentProfile(snap.docs[0].data() as Student);
+        const activeDoc = snap.docs
+          .map((d) => d.data() as Student)
+          .find((s) => s.archived !== true);
+        if (activeDoc) {
+          setStudentProfile(activeDoc);
           setProfileLoaded(true);
           return;
         }
@@ -117,13 +105,19 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
             const fallbackSnap = await getDoc(doc(db, 'students', currentUser.linkedRecordId));
             if (fallbackSnap.exists()) {
               const data = fallbackSnap.data() as Student;
-              if (data.centerId === center.id) {
+              if (data.centerId === center.id && data.archived !== true) {
                 setStudentProfile(data);
+              } else {
+                setStudentProfile(null);
               }
+            } else {
+              setStudentProfile(null);
             }
           } catch {
-            // Ignore fallback read failure under rules
+            setStudentProfile(null);
           }
+        } else {
+          setStudentProfile(null);
         }
         setProfileLoaded(true);
       },
@@ -142,9 +136,11 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
       (snap) => {
         const list = snap.docs.map((d) => d.data() as AttendanceRecord);
         list.sort((a, b) => b.date.localeCompare(a.date));
-        setAttendanceRecords(list);
+        setRawAttendance(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'attendance')));
+      }
     );
 
     const unsubGrades = onSnapshot(
@@ -156,9 +152,11 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
       (snap) => {
         const list = snap.docs.map((d) => d.data() as GradeRecord);
         list.sort((a, b) => b.date.localeCompare(a.date));
-        setGradeRecords(list);
+        setRawGrades(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'grades')
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'grades')));
+      }
     );
 
     const unsubTests = onSnapshot(
@@ -168,7 +166,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
         where('isPublished', '==', true)
       ),
       (snap) => {
-        setTests(snap.docs.map((d) => d.data() as WeeklyTest));
+        setRawTests(snap.docs.map((d) => d.data() as WeeklyTest));
       },
       (err) => {
         console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'tests')));
@@ -182,9 +180,11 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
         where('studentUid', '==', currentUser.uid)
       ),
       (snap) => {
-        setSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
+        setRawSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'test_submissions')
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'test_submissions')));
+      }
     );
 
     return () => {
@@ -196,19 +196,40 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
     };
   }, [center.id, currentUser.uid, currentUser.linkedRecordId]);
 
+  const attendanceRecords = useMemo(
+    () => rawAttendance.filter((a) => a.archived !== true),
+    [rawAttendance]
+  );
+  const gradeRecords = useMemo(
+    () => rawGrades.filter((g) => g.archived !== true),
+    [rawGrades]
+  );
+  const submissions = useMemo(
+    () =>
+      rawSubmissions
+        .filter((s) => s.archived !== true)
+        .sort(
+          (a, b) =>
+            toTimestampMillis(b.submittedAt ?? b.gradedAt) -
+            toTimestampMillis(a.submittedAt ?? a.gradedAt)
+        ),
+    [rawSubmissions]
+  );
+
   const relevantTests = useMemo(() => {
     if (!studentProfile) return [];
     const studentGroupId = studentProfile.groupId;
     const studentCourse = (studentProfile.course || '').trim().toLowerCase();
 
-    return tests
-      .filter((t) => {
+    return rawTests
+      .filter((tst) => {
+        if (tst.archived === true) return false;
         const isPublishedStatus =
-          t.isPublished === true && (!t.status || t.status === 'published');
-        if (!isPublishedStatus || t.centerId !== center.id) return false;
-        const testCourse = (t.course || '').trim().toLowerCase();
-        const matchesGroup = t.groupId === studentGroupId;
-        const matchesCourseWide = t.groupId === 'all' && testCourse === studentCourse;
+          tst.isPublished === true && (!tst.status || tst.status === 'published');
+        if (!isPublishedStatus || tst.centerId !== center.id) return false;
+        const testCourse = (tst.course || '').trim().toLowerCase();
+        const matchesGroup = tst.groupId === studentGroupId;
+        const matchesCourseWide = tst.groupId === 'all' && testCourse === studentCourse;
         return matchesGroup || matchesCourseWide;
       })
       .sort(
@@ -216,10 +237,10 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           toTimestampMillis(b.publishedAt ?? b.createdAt) -
           toTimestampMillis(a.publishedAt ?? a.createdAt)
       );
-  }, [tests, studentProfile, center.id]);
+  }, [rawTests, studentProfile, center.id]);
 
   const averageGrade = useMemo(() => {
-    if (gradeRecords.length === 0) return 0;
+    if (gradeRecords.length === 0) return null;
     const sum = gradeRecords.reduce((acc, g) => acc + g.score, 0);
     return Math.round(sum / gradeRecords.length);
   }, [gradeRecords]);
@@ -229,59 +250,24 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
     const present = attendanceRecords.filter((a) => a.status === 'present').length;
     const late = attendanceRecords.filter((a) => a.status === 'late').length;
     const absent = attendanceRecords.filter((a) => a.status === 'absent').length;
-    const percentage = total > 0 ? Math.round(((present + late) / total) * 100) : 100;
+    const percentage = total > 0 ? Math.round(((present + late) / total) * 100) : null;
     return { total, present, late, absent, percentage };
   }, [attendanceRecords]);
 
-  const openReview = useCallback(async (sub: TestSubmission, testObj: WeeklyTest | null) => {
+  const openReview = useCallback((sub: TestSubmission, testObj: WeeklyTest | null) => {
     setReviewSubmission(sub);
     setReviewTest(testObj);
-    try {
-      const keySnap = await getDoc(doc(db, 'test_answer_keys', sub.testId));
-      if (keySnap.exists()) {
-        const keyData = keySnap.data() as TestAnswerKey;
-        setReviewKey(keyData);
-
-        if (testObj) {
-          let autoScore = 0;
-          let maxScore = 0;
-          const gradedAnswers = sub.answers.map((ans) => {
-            const q = testObj.questions.find((item) => item.id === ans.questionId);
-            const keyItem = keyData.answers.find((item) => item.questionId === ans.questionId);
-            const pts = q?.points ?? 20;
-            maxScore += pts;
-            if (q?.type === 'mcq' && keyItem) {
-              const isCorrect = ans.selectedIndex === keyItem.correctIndex;
-              if (isCorrect) autoScore += pts;
-              return { ...ans, isCorrect, pointsAwarded: isCorrect ? pts : 0 };
-            }
-            return ans;
-          });
-          setReviewSubmission({
-            ...sub,
-            answers: gradedAnswers,
-            autoScore,
-            totalScore: autoScore + sub.manualScore,
-            maxScore: maxScore || sub.maxScore,
-            percentage: maxScore ? Math.round(((autoScore + sub.manualScore) / maxScore) * 100) : sub.percentage,
-          });
-        }
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, `test_answer_keys/${sub.testId}`);
-    }
+    setTestSubmitSuccess(null);
   }, []);
 
   const handleSubmitTest = useCallback(async () => {
     if (!takingTest || !studentProfile || submittingTest) return;
     setSubmittingTest(true);
     setTestSubmitError(null);
-    try {
-      const submissionId = `${currentUser.uid}_${takingTest.id}`;
-      const maxScore = takingTest.questions.reduce((acc, q) => acc + (q.points || 20), 0);
-      const hasWritten = takingTest.questions.some((q) => q.type === 'written');
+    setTestSubmitSuccess(null);
 
-      const answersPayload: SubmissionAnswerItem[] = takingTest.questions.map((q) => ({
+    try {
+      const answersPayload = takingTest.questions.map((q) => ({
         questionId: q.id,
         selectedIndex: q.type === 'mcq' ? selectedMcq[q.id] ?? null : null,
         ...(q.type === 'written' ? { writtenText: (writtenAnswers[q.id] ?? '').trim() } : {}),
@@ -290,65 +276,59 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
       const totalDurationSecs = (takingTest.durationMinutes || 15) * 60;
       const timeSpentSeconds = Math.max(1, totalDurationSecs - Math.max(0, secondsLeft));
 
-      const initialSubmission: TestSubmission = {
-        id: submissionId,
-        centerId: center.id,
+      const res = await callSubmitAndGradeTest({
         testId: takingTest.id,
-        testTitle: takingTest.title,
-        course: takingTest.course,
-        groupId: studentProfile.groupId,
-        studentId: studentProfile.id,
-        studentUid: currentUser.uid,
-        studentName: studentProfile.fullName,
-        teacherUid: takingTest.teacherUid,
-        answers: answersPayload,
-        autoScore: 0,
-        manualScore: 0,
-        totalScore: 0,
-        maxScore: maxScore || 100,
-        percentage: 0,
         timeSpentSeconds,
-        status: hasWritten ? 'pending_review' : 'graded',
-        submittedAt: serverTimestamp(),
-      };
+        answers: answersPayload,
+      });
 
-      await setDoc(doc(db, 'test_submissions', submissionId), initialSubmission);
+      let gradedSubmission: TestSubmission | null = null;
+      try {
+        const subSnap = await getDoc(doc(db, 'test_submissions', res.id));
+        if (subSnap.exists()) {
+          gradedSubmission = subSnap.data() as TestSubmission;
+        }
+      } catch {
+        // Fallback below if transient read fails
+      }
 
-      const keySnap = await getDoc(doc(db, 'test_answer_keys', takingTest.id));
-      let finalSubmission = initialSubmission;
-      if (keySnap.exists()) {
-        const keyData = keySnap.data() as TestAnswerKey;
-        let autoScore = 0;
-        const gradedAnswers = answersPayload.map((ans) => {
-          const q = takingTest.questions.find((item) => item.id === ans.questionId);
-          const k = keyData.answers.find((item) => item.questionId === ans.questionId);
-          const pts = q?.points ?? 20;
-          if (q?.type === 'mcq' && k) {
-            const isCorrect = ans.selectedIndex === k.correctIndex;
-            if (isCorrect) autoScore += pts;
-            return { ...ans, isCorrect, pointsAwarded: isCorrect ? pts : 0 };
-          }
-          return ans;
-        });
-        const percentage = maxScore ? Math.round((autoScore / maxScore) * 100) : 0;
-        finalSubmission = {
-          ...initialSubmission,
-          answers: gradedAnswers,
-          autoScore,
-          totalScore: autoScore,
-          percentage,
+      if (!gradedSubmission) {
+        const fallbackAnswers: SubmissionAnswerItem[] = answersPayload.map((a) => ({
+          questionId: a.questionId,
+          selectedIndex: a.selectedIndex,
+          writtenText: a.writtenText,
+        }));
+        gradedSubmission = {
+          id: res.id,
+          centerId: center.id,
+          testId: takingTest.id,
+          testTitle: takingTest.title,
+          course: takingTest.course,
+          groupId: studentProfile.groupId,
+          studentId: studentProfile.id,
+          studentUid: currentUser.uid,
+          studentName: studentProfile.fullName,
+          teacherUid: takingTest.teacherUid,
+          answers: fallbackAnswers,
+          autoScore: res.autoScore,
+          manualScore: 0,
+          totalScore: res.totalScore,
+          maxScore: res.maxScore,
+          percentage: res.percentage,
+          timeSpentSeconds,
+          status: res.status,
         };
-        setReviewKey(keyData);
       }
 
       const finishedTest = takingTest;
       setTakingTest(null);
       setReviewTest(finishedTest);
-      setReviewSubmission(finalSubmission);
+      setReviewSubmission(gradedSubmission);
+      setTestSubmitSuccess(t.student.testSavedServerMsg);
     } catch (err) {
-      const info = buildFirestoreErrorInfo(err, OperationType.CREATE, 'test_submissions');
-      console.error('Firestore Error:', JSON.stringify(info));
-      setTestSubmitError('Ирсоли ҷавобҳои тест иҷро нашуд. Лутфан дубора кӯшиш кунед.');
+      const { message } = extractCloudFunctionError(err);
+      console.error('Submit test error:', err);
+      setTestSubmitError(message || t.student.submitError);
     } finally {
       setSubmittingTest(false);
     }
@@ -356,69 +336,178 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
     takingTest,
     studentProfile,
     submittingTest,
-    currentUser.uid,
-    center.id,
     selectedMcq,
     writtenAnswers,
     secondsLeft,
+    center.id,
+    currentUser.uid,
+    t.student.testSavedServerMsg,
+    t.student.submitError,
   ]);
 
   useEffect(() => {
-    if (!takingTest) return;
-    if (secondsLeft <= 0) {
-      handleSubmitTest();
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => prev - 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [takingTest, secondsLeft, handleSubmitTest]);
+    latestSubmitRef.current = handleSubmitTest;
+  }, [handleSubmitTest]);
 
-  const startTest = (test: WeeklyTest) => {
-    setTakingTest(test);
+  useEffect(() => {
+    if (!takingTest) return;
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((testDeadlineMsRef.current - Date.now()) / 1000));
+      setSecondsLeft(remaining);
+      if (remaining <= 0 && !autoSubmittedRef.current) {
+        autoSubmittedRef.current = true;
+        void latestSubmitRef.current();
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => window.clearInterval(timer);
+  }, [takingTest?.id]);
+
+  const startTest = (tst: WeeklyTest) => {
+    const totalSeconds = (tst.durationMinutes || 15) * 60;
+    autoSubmittedRef.current = false;
+    testDeadlineMsRef.current = Date.now() + totalSeconds * 1000;
+    setTestSubmitError(null);
+    setTestSubmitSuccess(null);
+    setConfirmExitTest(false);
+    setTakingTest(tst);
     setCurrentQuestionIdx(0);
     setSelectedMcq({});
     setWrittenAnswers({});
-    setSecondsLeft((test.durationMinutes || 15) * 60);
+    setSecondsLeft(totalSeconds);
     setReviewSubmission(null);
   };
 
   const formatTimer = (secs: number) => {
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
+    const m = Math.floor(Math.max(0, secs) / 60);
+    const s = Math.max(0, secs) % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
   if (takingTest) {
     const q = takingTest.questions[currentQuestionIdx];
     const isLast = currentQuestionIdx === takingTest.questions.length - 1;
+    const answeredCount = takingTest.questions.filter((item) =>
+      item.type === 'mcq'
+        ? selectedMcq[item.id] !== undefined
+        : Boolean((writtenAnswers[item.id] ?? '').trim())
+    ).length;
+
     return (
-      <div className="max-w-2xl mx-auto px-4 py-8 space-y-6">
+      <div className="max-w-2xl mx-auto px-4 py-6 sm:py-8 space-y-5">
         {testSubmitError && (
-          <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start gap-2.5">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-            <span>{testSubmitError}</span>
+          <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+              <span>{testSubmitError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleSubmitTest()}
+              disabled={submittingTest}
+              className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold shrink-0"
+            >
+              {t.common.retry}
+            </button>
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-4 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A]">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A]">
+          <div className="min-w-0">
             <div className="text-xs text-slate-500 dark:text-slate-400">{takingTest.course}</div>
-            <div className="text-sm font-bold text-slate-900 dark:text-white">{takingTest.title}</div>
+            <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{takingTest.title}</div>
           </div>
-          <div className="flex items-center gap-2 font-mono-tabular text-base font-bold text-[#0943FF] dark:text-[#60A5FA]">
-            <Clock className="w-4 h-4" />
-            <span>{formatTimer(secondsLeft)}</span>
+          <div className="flex items-center gap-3 shrink-0">
+            <div
+              className={`flex items-center gap-1.5 font-mono-tabular text-base font-bold ${
+                secondsLeft <= 60 ? 'text-red-600 dark:text-red-400' : 'text-[#0943FF] dark:text-[#60A5FA]'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              <span>{formatTimer(secondsLeft)}</span>
+            </div>
+            <button
+              type="button"
+              disabled={submittingTest}
+              onClick={() => setConfirmExitTest((prev) => !prev)}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {t.student.exitTestBtn}
+            </button>
           </div>
         </div>
+
+        {confirmExitTest && (
+          <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span>{t.student.exitTestConfirm}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmExitTest(false)}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-medium"
+              >
+                {t.student.continueTestBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmExitTest(false);
+                  setTakingTest(null);
+                }}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+              >
+                {t.student.exitTestBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {takingTest.questions.length > 1 && (
+          <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-2">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>{t.student.questionNavLabel}</span>
+              <span className="font-mono-tabular">
+                {answeredCount}/{takingTest.questions.length} {t.student.answeredCount}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {takingTest.questions.map((item, idx) => {
+                const isCurrent = idx === currentQuestionIdx;
+                const isAnswered =
+                  item.type === 'mcq'
+                    ? selectedMcq[item.id] !== undefined
+                    : Boolean((writtenAnswers[item.id] ?? '').trim());
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setCurrentQuestionIdx(idx)}
+                    className={`min-w-[34px] h-[34px] px-2 rounded-lg text-xs font-mono-tabular font-semibold border transition-colors ${
+                      isCurrent
+                        ? 'bg-[#0943FF] border-[#0943FF] text-white'
+                        : isAnswered
+                        ? 'bg-[#EEF4FF] dark:bg-blue-950/60 border-blue-300 dark:border-blue-800 text-[#0132AB] dark:text-blue-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-5">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
             <span>
-              Саволи {currentQuestionIdx + 1} аз {takingTest.questions.length}
+              {t.teacher.questionLabel} {currentQuestionIdx + 1} {t.student.questionOf}{' '}
+              {takingTest.questions.length}
             </span>
-            <span>{q.points} хол</span>
+            <span>
+              {q.points} {t.student.pointsSuffix}
+            </span>
           </div>
 
           <h2 className="text-lg font-semibold text-slate-900 dark:text-white leading-relaxed">
@@ -450,7 +539,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
               rows={4}
               value={writtenAnswers[q.id] ?? ''}
               onChange={(e) => setWrittenAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-              placeholder="Ҷавоби худро нависед..."
+              placeholder={t.student.writtenPlaceholder}
               className="w-full p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
             />
           )}
@@ -460,19 +549,19 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
               type="button"
               disabled={currentQuestionIdx === 0}
               onClick={() => setCurrentQuestionIdx((i) => Math.max(0, i - 1))}
-              className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium disabled:opacity-40"
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40"
             >
-              Қаблӣ
+              {t.common.previous}
             </button>
 
             {isLast ? (
               <button
                 type="button"
-                onClick={handleSubmitTest}
+                onClick={() => void handleSubmitTest()}
                 disabled={submittingTest}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-50"
               >
-                {submittingTest ? 'Ирсол...' : 'Анҷом ва супоридан'}
+                {submittingTest ? t.student.submittingTest : t.student.finishSubmitBtn}
               </button>
             ) : (
               <button
@@ -482,7 +571,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
                 }
                 className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold"
               >
-                <span>Навбатӣ</span>
+                <span>{t.common.next}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             )}
@@ -497,10 +586,10 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
       <aside className="hidden lg:flex lg:w-64 shrink-0 flex-col gap-2">
         <div className="p-4 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-2.5 mb-2">
           <div className="pb-2 border-b border-slate-100 dark:border-slate-800">
-            <HamkorLogo variant="auto" className="h-5" alt="HAMKOR" />
+            <HamkorLogo variant="auto" className="h-5" alt={t.brand.name} />
           </div>
           <div className="space-y-0.5">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Кабинети донишҷӯ</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.cabinetLabel}</div>
             <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
               {studentProfile?.fullName ?? currentUser.fullName}
             </div>
@@ -520,7 +609,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <User className="w-4 h-4" />
-          <span>Кабинети шахсӣ</span>
+          <span>{t.student.tabCabinet}</span>
         </button>
 
         <button
@@ -533,7 +622,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <FileCheck2 className="w-4 h-4" />
-          <span>Тестҳои ҳафтаина</span>
+          <span>{t.student.tabTests}</span>
         </button>
 
         <button
@@ -546,7 +635,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <BarChart3 className="w-4 h-4" />
-          <span>Ҳисоботи ман</span>
+          <span>{t.student.tabReport}</span>
         </button>
       </aside>
 
@@ -555,87 +644,84 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           <div className="space-y-6">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                Кабинети шахсӣ
+                {t.student.personalCabinetTitle}
               </h1>
               <p className="text-sm text-slate-500 dark:text-slate-400">
                 {studentProfile
                   ? `${studentProfile.groupName} · ${studentProfile.course}`
-                  : 'Таърихи давомот, баҳоҳо ва пешрафти таълимӣ'}
+                  : t.student.personalCabinetSubtitle}
               </p>
             </div>
 
-            {/* 4 KPI Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Фоизи давомот</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.attendancePct}</div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-emerald-700 dark:text-emerald-400">
-                  {attendanceStats.percentage}%
+                  {attendanceStats.percentage !== null ? `${attendanceStats.percentage}%` : '—'}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  {attendanceStats.present} ҳозир · {attendanceStats.late} дер · {attendanceStats.absent} ғоиб
+                  {attendanceStats.present} · {attendanceStats.late} · {attendanceStats.absent}
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Баҳои миёна</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.avgGrade}</div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-[#0943FF] dark:text-[#60A5FA]">
-                  {averageGrade}
+                  {averageGrade !== null ? averageGrade : '—'}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  Аз 100 хол ({gradeRecords.length} баҳо)
+                  {t.reports.outOf100} ({gradeRecords.length})
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Дарсҳои қайдшуда</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.recordedLessons}</div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                   {attendanceStats.total}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Дар журнали электронӣ
+                  {t.student.inJournal}
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Тестҳо</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.testsLabel}</div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                   {submissions.length}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Супоридашуда
+                  {t.student.submittedLabel}
                 </div>
               </div>
             </div>
 
-            {/* Progress Line Chart */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
               <div>
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Графикаи пешрафти баҳоҳо
+                  {t.student.progressChartTitle}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Тағйирёбии баҳоҳои шумо аз рӯи санаи дарсҳо
+                  {t.student.progressChartSubtitle}
                 </p>
               </div>
               <ProgressLineChart grades={gradeRecords} />
             </div>
 
-            {/* Attendance History & Grades List */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Attendance History */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Таърихи давомот
+                    {t.student.attendanceHistoryTitle}
                   </h2>
                   <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                    {attendanceStats.percentage}% ҳузур
+                    {attendanceStats.percentage !== null ? `${attendanceStats.percentage}%` : '—'}{' '}
+                    {t.student.presentShort}
                   </span>
                 </div>
 
                 {attendanceRecords.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400 py-6 text-center">
-                    Ҳанӯз сабти давомот вуҷуд надорад.
+                    {t.student.noAttendanceYet}
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -662,7 +748,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
                           </span>
                           <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${statusColor}`}>
                             <StatusIcon className="w-4 h-4 shrink-0" />
-                            <span>{ATTENDANCE_LABELS_TG[rec.status]}</span>
+                            <span>{t.attendance[rec.status]}</span>
                           </span>
                         </div>
                       );
@@ -671,20 +757,19 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
                 )}
               </div>
 
-              {/* Grades List */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Рӯйхати баҳоҳо ва шарҳҳо
+                    {t.student.gradesListTitle}
                   </h2>
                   <span className="text-xs font-mono-tabular text-[#0943FF] dark:text-[#60A5FA] font-semibold">
-                    Миёна: {averageGrade}/100
+                    {t.student.avgPrefix} {averageGrade !== null ? `${averageGrade}/100` : '—'}
                   </span>
                 </div>
 
                 {gradeRecords.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400 py-6 text-center">
-                    Ҳанӯз баҳо сабт нашудааст.
+                    {t.student.noGradesYet}
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -716,49 +801,81 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           <div className="space-y-6">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                Тестҳои ҳафтаина
+                {t.student.weeklyTestsTitle}
               </h1>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Ҳар як тестро танҳо як маротиба супоридан мумкин аст
+                {t.student.oneAttemptHint}
               </p>
             </div>
+
+            {testSubmitSuccess && (
+              <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 text-sm flex items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>{testSubmitSuccess}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTestSubmitSuccess(null)}
+                  aria-label={t.common.dismiss}
+                  className="p-1 rounded-lg opacity-70 hover:opacity-100 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
 
             {reviewSubmission && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                      Натиҷа: {reviewSubmission.testTitle}
+                      {t.student.resultPrefix} {reviewSubmission.testTitle}
                     </h2>
                     <p className="text-sm font-mono-tabular text-[#0943FF] dark:text-[#60A5FA] font-semibold">
-                      Хол: {reviewSubmission.totalScore}/{reviewSubmission.maxScore} ({reviewSubmission.percentage}%)
+                      {t.reports.scoreCol}: {reviewSubmission.totalScore}/{reviewSubmission.maxScore} (
+                      {reviewSubmission.percentage}%)
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => setReviewSubmission(null)}
-                    className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                    className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
                   >
-                    Пӯшидан
+                    {t.common.close}
                   </button>
                 </div>
 
-                {reviewTest && reviewKey && (
+                {reviewTest && (
                   <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
                     {reviewTest.questions.map((q, idx) => {
                       const stuAns = reviewSubmission.answers.find((a) => a.questionId === q.id);
-                      const keyAns = reviewKey.answers.find((k) => k.questionId === q.id);
                       const isCorrect =
-                        q.type === 'mcq' &&
-                        keyAns &&
-                        stuAns?.selectedIndex === keyAns.correctIndex;
+                        stuAns?.isCorrect === true ||
+                        (q.type === 'mcq' &&
+                          typeof stuAns?.correctIndex === 'number' &&
+                          stuAns?.selectedIndex === stuAns.correctIndex);
+
+                      const selectedOptionText =
+                        typeof stuAns?.selectedIndex === 'number' && q.options?.[stuAns.selectedIndex]
+                          ? q.options[stuAns.selectedIndex]
+                          : t.student.notSelected;
+
+                      const correctOptionText =
+                        stuAns?.correctAnswerText ||
+                        (typeof stuAns?.correctIndex === 'number' && q.options?.[stuAns.correctIndex]
+                          ? q.options[stuAns.correctIndex]
+                          : '');
+
                       return (
                         <div
                           key={q.id}
                           className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5 text-sm"
                         >
                           <div className="flex items-start gap-2 font-medium text-slate-900 dark:text-white">
-                            {isCorrect ? (
+                            {q.type === 'written' && stuAns?.isCorrect === null ? (
+                              <Clock className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                            ) : isCorrect ? (
                               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                             ) : (
                               <XCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -767,19 +884,32 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
                               {idx + 1}. {q.prompt}
                             </span>
                           </div>
-                          {q.type === 'mcq' && q.options && keyAns && (
+
+                          {q.type === 'mcq' ? (
                             <div className="pl-6 text-xs space-y-1 text-slate-600 dark:text-slate-400">
                               <div>
-                                Ҷавоби шумо:{' '}
+                                {t.student.yourAnswer}{' '}
                                 <span className="font-medium text-slate-800 dark:text-slate-200">
-                                  {typeof stuAns?.selectedIndex === 'number'
-                                    ? q.options[stuAns.selectedIndex]
-                                    : 'Интихоб нашуд'}
+                                  {selectedOptionText}
                                 </span>
                               </div>
-                              {!isCorrect && typeof keyAns.correctIndex === 'number' && (
+                              {!isCorrect && correctOptionText && (
                                 <div className="text-emerald-700 dark:text-emerald-400">
-                                  Ҷавоби дуруст: {q.options[keyAns.correctIndex]}
+                                  {t.student.correctAnswer} {correctOptionText}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="pl-6 text-xs space-y-1 text-slate-600 dark:text-slate-400">
+                              <div>
+                                {t.student.yourAnswer}{' '}
+                                <span className="font-medium text-slate-800 dark:text-slate-200">
+                                  {stuAns?.writtenText || t.teacher.noAnswerProvided}
+                                </span>
+                              </div>
+                              {stuAns?.sampleAnswer && (
+                                <div className="text-emerald-700 dark:text-emerald-400">
+                                  {t.student.correctAnswer} {stuAns.sampleAnswer}
                                 </div>
                               )}
                             </div>
@@ -794,54 +924,57 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
 
             {!profileLoaded ? (
               <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500 dark:text-slate-400">
-                Боркунии тестҳои дастрас...
+                {t.student.loadingTests}
               </div>
             ) : !studentProfile ? (
               <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500 dark:text-slate-400">
-                Профили донишҷӯ ба гурӯҳ вобаста нашудааст. Лутфан ба маъмури марказ муроҷиат кунед.
+                {t.student.noProfileLinked}
               </div>
             ) : relevantTests.length === 0 ? (
               <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500 dark:text-slate-400">
-                Ҳоло барои гурӯҳ ё курси шумо («{studentProfile.groupName} · {studentProfile.course}») тести нашршуда мавҷуд нест.
+                {t.student.noPublishedTests} ({studentProfile.groupName} · {studentProfile.course})
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {relevantTests.map((t) => {
-                  const existingSub = submissions.find((s) => s.testId === t.id);
-                  const pubDate = formatDateLabel(t.publishedAt ?? t.createdAt);
+                {relevantTests.map((tst) => {
+                  const existingSub = submissions.find((s) => s.testId === tst.id);
+                  const pubDate = formatDateLabel(tst.publishedAt ?? tst.createdAt);
                   return (
                     <div
-                      key={t.id}
+                      key={tst.id}
                       className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 flex flex-col justify-between gap-4"
                     >
                       <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA]">
-                            {t.course}
+                            {tst.course}
                           </span>
                           <span className="text-xs font-mono-tabular text-slate-500">
-                            {t.questions.length} савол · {t.durationMinutes} дақ
+                            {tst.questions.length} {t.teacher.questionsCount} · {tst.durationMinutes}{' '}
+                            {t.teacher.minutesShort}
                           </span>
                         </div>
                         <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                          {t.title}
+                          {tst.title}
                         </h3>
-                        {t.description && (
+                        {tst.description && (
                           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                            {t.description}
+                            {tst.description}
                           </p>
                         )}
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-1">
-                          <span>Омӯзгор: {t.teacherName}</span>
+                          <span>
+                            {t.student.teacherPrefix} {tst.teacherName}
+                          </span>
                           {pubDate && (
                             <span className="inline-flex items-center gap-1 font-mono-tabular">
                               <Calendar className="w-3.5 h-3.5" />
-                              Нашр: {pubDate}
+                              {t.student.publishedPrefix} {pubDate}
                             </span>
                           )}
-                          {t.dueDate && (
+                          {tst.dueDate && (
                             <span className="font-mono-tabular text-amber-700 dark:text-amber-400 font-medium">
-                              Мӯҳлат: {t.dueDate}
+                              {t.student.duePrefix} {tst.dueDate}
                             </span>
                           )}
                         </div>
@@ -850,18 +983,18 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
                       {existingSub ? (
                         <button
                           type="button"
-                          onClick={() => openReview(existingSub, t)}
+                          onClick={() => openReview(existingSub, tst)}
                           className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                         >
-                          Натиҷа: {existingSub.percentage}% · Тафсилот
+                          {t.student.resultPrefix} {existingSub.percentage}% · {t.student.viewResultBtn}
                         </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => startTest(t)}
+                          onClick={() => startTest(tst)}
                           className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-semibold"
                         >
-                          Оғози тест
+                          {t.student.startTestBtn}
                         </button>
                       )}
                     </div>
@@ -899,7 +1032,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <User className="w-4 h-4" />
-          <span>Кабинет</span>
+          <span className="truncate max-w-[90px]">{t.student.tabCabinet}</span>
         </button>
         <button
           type="button"
@@ -911,7 +1044,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <FileCheck2 className="w-4 h-4" />
-          <span>Тестҳо</span>
+          <span className="truncate max-w-[90px]">{t.student.tabTests}</span>
         </button>
         <button
           type="button"
@@ -923,7 +1056,7 @@ export function StudentPanel({ currentUser, center }: StudentPanelProps) {
           }`}
         >
           <BarChart3 className="w-4 h-4" />
-          <span>Ҳисобот</span>
+          <span className="truncate max-w-[90px]">{t.student.tabReport}</span>
         </button>
       </nav>
     </div>

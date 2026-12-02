@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   collection,
-  doc,
-  getDoc,
   onSnapshot,
   query,
   where,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
   ArrowUpDown,
   BarChart3,
   BookOpen,
@@ -17,13 +16,13 @@ import {
   FileSpreadsheet,
   FileText,
   Layers,
-  AlertCircle,
   User,
+  X,
   XCircle,
 } from 'lucide-react';
-import { db, OperationType, handleFirestoreError } from '../firebase';
+import { buildFirestoreErrorInfo, db, OperationType } from '../firebase';
+import { getLocalMonthString, toTimestampMillis } from '../utils/date';
 import {
-  ATTENDANCE_LABELS_TG,
   AttendanceRecord,
   Center,
   DEFAULT_COURSES,
@@ -35,8 +34,15 @@ import {
   UserAccount,
   WeeklyTest,
 } from '../types';
-import { ProgressLineChart } from './ProgressLineChart';
+import { useTranslation } from '../i18n/LanguageContext';
 import { CourseComparisonChart } from './CourseComparisonChart';
+import { ProgressLineChart } from './ProgressLineChart';
+import {
+  exportCourseReportToExcel,
+  exportGroupReportToExcel,
+  exportStudentReportToExcel,
+  exportTestReportToExcel,
+} from '../utils/excelExport';
 import {
   CourseComparisonExportRow,
   exportCourseReportToPdf,
@@ -49,12 +55,6 @@ import {
   TestReportExportRow,
   TestWrongQuestionExportItem,
 } from '../utils/pdfExport';
-import {
-  exportCourseReportToExcel,
-  exportGroupReportToExcel,
-  exportStudentReportToExcel,
-  exportTestReportToExcel,
-} from '../utils/excelExport';
 
 type ReportType = 'student' | 'group' | 'test' | 'course';
 type GroupSortKey = 'fullName' | 'averageGrade' | 'attendancePct' | 'lastTestPct';
@@ -84,28 +84,48 @@ export function ReportsWorkspace({
   role,
   currentUser,
   center,
-  groups,
-  students,
+  groups: rawGroups,
+  students: rawStudents,
   tests: propTests,
-  submissions,
+  submissions: rawSubmissions,
   studentAttendance,
   studentGrades,
 }: ReportsWorkspaceProps) {
+  const { t } = useTranslation();
   const [reportType, setReportType] = useState<ReportType>(
     role === 'student' ? 'student' : 'group'
   );
-  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(
+  const [rawAttendance, setRawAttendance] = useState<AttendanceRecord[]>(
     studentAttendance ?? []
   );
-  const [gradeRecords, setGradeRecords] = useState<GradeRecord[]>(studentGrades ?? []);
-  const [centerTests, setCenterTests] = useState<WeeklyTest[]>(propTests ?? []);
+  const [rawGrades, setRawGrades] = useState<GradeRecord[]>(studentGrades ?? []);
+  const [rawCenterTests, setRawCenterTests] = useState<WeeklyTest[]>(propTests ?? []);
   const [answerKeysMap, setAnswerKeysMap] = useState<Record<string, TestAnswerKey>>({});
+
+  const groups = useMemo(() => rawGroups.filter((g) => g.archived !== true), [rawGroups]);
+  const students = useMemo(() => rawStudents.filter((s) => s.archived !== true), [rawStudents]);
+  const submissions = useMemo(
+    () => rawSubmissions.filter((s) => s.archived !== true),
+    [rawSubmissions]
+  );
+  const attendanceRecords = useMemo(
+    () => rawAttendance.filter((a) => a.archived !== true),
+    [rawAttendance]
+  );
+  const gradeRecords = useMemo(
+    () => rawGrades.filter((g) => g.archived !== true),
+    [rawGrades]
+  );
+  const activeTests = useMemo(
+    () => (propTests ?? rawCenterTests).filter((tst) => tst.archived !== true),
+    [propTests, rawCenterTests]
+  );
 
   // Filters & sorting
   const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id ?? '');
   const [selectedGroupId, setSelectedGroupId] = useState<string>(groups[0]?.id ?? '');
   const [groupMonthMode, setGroupMonthMode] = useState<'all' | 'month'>('all');
-  const [groupMonth, setGroupMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
+  const [groupMonth, setGroupMonth] = useState<string>(() => getLocalMonthString());
   const [groupSortKey, setGroupSortKey] = useState<GroupSortKey>('fullName');
   const [groupSortAsc, setGroupSortAsc] = useState<boolean>(true);
   const [selectedTestId, setSelectedTestId] = useState<string>('');
@@ -115,37 +135,48 @@ export function ReportsWorkspace({
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
-    if (studentAttendance) setAttendanceRecords(studentAttendance);
+    if (studentAttendance) setRawAttendance(studentAttendance);
   }, [studentAttendance]);
 
   useEffect(() => {
-    if (studentGrades) setGradeRecords(studentGrades);
+    if (studentGrades) setRawGrades(studentGrades);
   }, [studentGrades]);
 
   useEffect(() => {
-    if (propTests) setCenterTests(propTests);
+    if (propTests) setRawCenterTests(propTests);
   }, [propTests]);
 
   useEffect(() => {
-    if (!selectedStudentId && students.length > 0) {
+    if (students.length === 0) {
+      if (selectedStudentId) setSelectedStudentId('');
+      return;
+    }
+    if (!selectedStudentId || !students.some((s) => s.id === selectedStudentId)) {
       setSelectedStudentId(students[0].id);
     }
   }, [students, selectedStudentId]);
 
   useEffect(() => {
-    if (!selectedGroupId && groups.length > 0) {
+    if (groups.length === 0) {
+      if (selectedGroupId) setSelectedGroupId('');
+      return;
+    }
+    if (!selectedGroupId || !groups.some((g) => g.id === selectedGroupId)) {
       setSelectedGroupId(groups[0].id);
     }
   }, [groups, selectedGroupId]);
 
-  const activeTests = propTests ?? centerTests;
   useEffect(() => {
-    if (!selectedTestId && activeTests.length > 0) {
+    if (activeTests.length === 0) {
+      if (selectedTestId) setSelectedTestId('');
+      return;
+    }
+    if (!selectedTestId || !activeTests.some((tst) => tst.id === selectedTestId)) {
       setSelectedTestId(activeTests[0].id);
     }
   }, [activeTests, selectedTestId]);
 
-  // Role-scoped Firestore reads strictly honoring existing Security Rules
+  // Role-scoped Firestore reads: students NEVER access test_answer_keys
   useEffect(() => {
     if (role === 'student') {
       return;
@@ -180,14 +211,20 @@ export function ReportsWorkspace({
 
     const unsubAtt = onSnapshot(
       attQuery,
-      (snap) => setAttendanceRecords(snap.docs.map((d) => d.data() as AttendanceRecord)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
+      (snap) => setRawAttendance(snap.docs.map((d) => d.data() as AttendanceRecord)),
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'attendance')));
+        setFeedback({ type: 'error', text: t.errors.noPermission });
+      }
     );
 
     const unsubGr = onSnapshot(
       gradeQuery,
-      (snap) => setGradeRecords(snap.docs.map((d) => d.data() as GradeRecord)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'grades')
+      (snap) => setRawGrades(snap.docs.map((d) => d.data() as GradeRecord)),
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'grades')));
+        setFeedback({ type: 'error', text: t.errors.noPermission });
+      }
     );
 
     const unsubKeys = onSnapshot(
@@ -196,19 +233,25 @@ export function ReportsWorkspace({
         const map: Record<string, TestAnswerKey> = {};
         snap.docs.forEach((d) => {
           const data = d.data() as TestAnswerKey;
-          map[data.testId] = data;
+          if (data.archived !== true) {
+            map[data.testId] = data;
+          }
         });
         setAnswerKeysMap(map);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'test_answer_keys')
+      (err) => {
+        console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'test_answer_keys')));
+      }
     );
 
     let unsubTests: (() => void) | undefined;
     if (!propTests && role === 'admin') {
       unsubTests = onSnapshot(
         query(collection(db, 'tests'), where('centerId', '==', center.id)),
-        (snap) => setCenterTests(snap.docs.map((d) => d.data() as WeeklyTest)),
-        (err) => handleFirestoreError(err, OperationType.LIST, 'tests')
+        (snap) => setRawCenterTests(snap.docs.map((d) => d.data() as WeeklyTest)),
+        (err) => {
+          console.error('Firestore Error:', JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'tests')));
+        }
       );
     }
 
@@ -220,47 +263,15 @@ export function ReportsWorkspace({
     };
   }, [role, center.id, currentUser.uid, propTests]);
 
-  // For students: only fetch answer keys of tests they have already submitted (strict get rule)
-  useEffect(() => {
-    if (role !== 'student' || submissions.length === 0) return;
-    let cancelled = false;
-
-    const loadStudentKeys = async () => {
-      const map: Record<string, TestAnswerKey> = {};
-      await Promise.all(
-        submissions.map(async (sub) => {
-          try {
-            const snap = await getDoc(doc(db, 'test_answer_keys', sub.testId));
-            if (snap.exists()) {
-              const data = snap.data() as TestAnswerKey;
-              map[data.testId] = data;
-            }
-          } catch {
-            // Ignore if answer key is inaccessible
-          }
-        })
-      );
-      if (!cancelled) {
-        setAnswerKeysMap(map);
-      }
-    };
-
-    loadStudentKeys();
-    return () => {
-      cancelled = true;
-    };
-  }, [role, submissions]);
-
-  // Helper to enrich submission score & wrong questions using test + answer key
   const evaluateSubmission = (sub: TestSubmission) => {
-    const testObj = activeTests.find((t) => t.id === sub.testId);
+    const testObj = activeTests.find((tst) => tst.id === sub.testId);
     const keyObj = answerKeysMap[sub.testId];
     const wrongQuestions: TestWrongQuestionExportItem[] = [];
 
     let computedAutoScore = sub.autoScore;
     let computedMaxScore = sub.maxScore || 100;
 
-    if (testObj && keyObj) {
+    if (testObj) {
       let autoSum = 0;
       let maxSum = 0;
 
@@ -268,22 +279,34 @@ export function ReportsWorkspace({
         const pts = q.points || 20;
         maxSum += pts;
         const ans = sub.answers.find((a) => a.questionId === q.id);
-        const key = keyObj.answers.find((k) => k.questionId === q.id);
+        const key = keyObj?.answers.find((k) => k.questionId === q.id);
 
-        if (q.type === 'mcq' && key) {
+        if (q.type === 'mcq') {
+          const resolvedCorrectIdx =
+            typeof key?.correctIndex === 'number'
+              ? key.correctIndex
+              : typeof ans?.correctIndex === 'number'
+              ? ans.correctIndex
+              : null;
+
           const isCorrect =
-            typeof ans?.selectedIndex === 'number' && ans.selectedIndex === key.correctIndex;
+            ans?.isCorrect === true ||
+            (typeof ans?.selectedIndex === 'number' &&
+              resolvedCorrectIdx !== null &&
+              ans.selectedIndex === resolvedCorrectIdx);
+
           if (isCorrect) {
             autoSum += pts;
           } else {
             const studentAnswerText =
               typeof ans?.selectedIndex === 'number' && q.options?.[ans.selectedIndex]
                 ? q.options[ans.selectedIndex]
-                : 'Интихоб нашуд';
+                : t.student.notSelected;
             const correctAnswerText =
-              typeof key.correctIndex === 'number' && q.options?.[key.correctIndex]
-                ? q.options[key.correctIndex]
-                : '—';
+              ans?.correctAnswerText ||
+              (resolvedCorrectIdx !== null && q.options?.[resolvedCorrectIdx]
+                ? q.options[resolvedCorrectIdx]
+                : '—');
             wrongQuestions.push({
               questionIndex: idx + 1,
               prompt: q.prompt,
@@ -297,8 +320,8 @@ export function ReportsWorkspace({
             wrongQuestions.push({
               questionIndex: idx + 1,
               prompt: q.prompt,
-              studentAnswer: ans?.writtenText?.trim() || 'Ҷавоб навишта нашуд',
-              correctAnswer: key?.sampleAnswer || 'Арзёбии хаттии омӯзгор',
+              studentAnswer: ans?.writtenText?.trim() || t.teacher.noAnswerProvided,
+              correctAnswer: key?.sampleAnswer || ans?.sampleAnswer || t.reports.noComment,
             });
           }
         }
@@ -326,14 +349,12 @@ export function ReportsWorkspace({
       maxScore: computedMaxScore,
       percentage,
       timeSpentLabel: formatTimeSpent(sub.timeSpentSeconds),
-      statusLabel: sub.status === 'graded' ? 'Баҳогузорӣ шуд' : 'Интизори санҷиш',
+      statusLabel: sub.status === 'graded' ? t.admin.statusGraded : t.admin.statusPending,
       wrongQuestions,
     };
   };
 
-  // ---------------------------------------------------------------------------
   // 1. STUDENT REPORT DATA
-  // ---------------------------------------------------------------------------
   const targetStudent = useMemo(
     () => students.find((s) => s.id === selectedStudentId) ?? students[0] ?? null,
     [students, selectedStudentId]
@@ -360,7 +381,7 @@ export function ReportsWorkspace({
   }, [studentGradeList]);
 
   const studentAttendancePct = useMemo(() => {
-    if (studentAttList.length === 0) return 0;
+    if (studentAttList.length === 0) return null;
     const attended = studentAttList.filter(
       (a) => a.status === 'present' || a.status === 'late'
     ).length;
@@ -369,9 +390,13 @@ export function ReportsWorkspace({
 
   const studentSubList = useMemo(() => {
     if (!targetStudent) return [];
-    return submissions.filter(
-      (s) => s.studentId === targetStudent.id || s.studentUid === targetStudent.uid
-    );
+    return submissions
+      .filter((s) => s.studentId === targetStudent.id || s.studentUid === targetStudent.uid)
+      .sort(
+        (a, b) =>
+          toTimestampMillis(b.submittedAt ?? b.gradedAt) -
+          toTimestampMillis(a.submittedAt ?? a.gradedAt)
+      );
   }, [submissions, targetStudent]);
 
   const studentTestRows: StudentPdfTestRow[] = useMemo(() => {
@@ -386,7 +411,7 @@ export function ReportsWorkspace({
         statusLabel: ev.statusLabel,
       };
     });
-  }, [studentSubList, activeTests, answerKeysMap]);
+  }, [studentSubList, activeTests, answerKeysMap, t]);
 
   const studentLessonRows: StudentPdfLessonRow[] = useMemo(() => {
     const allDates = Array.from(
@@ -408,9 +433,7 @@ export function ReportsWorkspace({
     });
   }, [studentAttList, studentGradeList]);
 
-  // ---------------------------------------------------------------------------
-  // 2. GROUP REPORT DATA (sortable & filterable by month)
-  // ---------------------------------------------------------------------------
+  // 2. GROUP REPORT DATA
   const selectedGroup = useMemo(
     () => groups.find((g) => g.id === selectedGroupId) ?? groups[0] ?? null,
     [groups, selectedGroupId]
@@ -435,16 +458,20 @@ export function ReportsWorkspace({
       );
 
       const attended = attList.filter((a) => a.status === 'present' || a.status === 'late').length;
-      const attendancePct = attList.length > 0 ? Math.round((attended / attList.length) * 100) : 0;
+      const attendancePct = attList.length > 0 ? Math.round((attended / attList.length) * 100) : null;
       const averageGrade =
         grList.length > 0
           ? Math.round(grList.reduce((acc, g) => acc + g.score, 0) / grList.length)
           : null;
 
-      const stSubs = submissions.filter(
-        (s) => s.studentId === st.id || s.studentUid === st.uid
-      );
-      const latestSub = stSubs[stSubs.length - 1];
+      const stSubs = submissions
+        .filter((s) => s.studentId === st.id || s.studentUid === st.uid)
+        .sort(
+          (a, b) =>
+            toTimestampMillis(b.submittedAt ?? b.gradedAt) -
+            toTimestampMillis(a.submittedAt ?? a.gradedAt)
+        );
+      const latestSub = stSubs[0];
       let lastTestScoreLabel = '—';
       let lastTestPct: number | null = null;
       if (latestSub) {
@@ -471,7 +498,7 @@ export function ReportsWorkspace({
       } else if (groupSortKey === 'averageGrade') {
         cmp = (a.averageGrade ?? -1) - (b.averageGrade ?? -1);
       } else if (groupSortKey === 'attendancePct') {
-        cmp = a.attendancePct - b.attendancePct;
+        cmp = (a.attendancePct ?? -1) - (b.attendancePct ?? -1);
       } else {
         cmp = (a.lastTestPct ?? -1) - (b.lastTestPct ?? -1);
       }
@@ -491,6 +518,7 @@ export function ReportsWorkspace({
     groupSortAsc,
     activeTests,
     answerKeysMap,
+    t,
   ]);
 
   const toggleGroupSort = (key: GroupSortKey) => {
@@ -502,11 +530,9 @@ export function ReportsWorkspace({
     }
   };
 
-  // ---------------------------------------------------------------------------
   // 3. TEST REPORT DATA
-  // ---------------------------------------------------------------------------
   const selectedTest = useMemo(
-    () => activeTests.find((t) => t.id === selectedTestId) ?? activeTests[0] ?? null,
+    () => activeTests.find((tst) => tst.id === selectedTestId) ?? activeTests[0] ?? null,
     [activeTests, selectedTestId]
   );
 
@@ -529,7 +555,7 @@ export function ReportsWorkspace({
         };
       })
       .sort((a, b) => b.percentage - a.percentage);
-  }, [selectedTest, submissions, activeTests, answerKeysMap]);
+  }, [selectedTest, submissions, activeTests, answerKeysMap, t]);
 
   const testAveragePct = useMemo(() => {
     if (testReportRows.length === 0) return 0;
@@ -538,9 +564,7 @@ export function ReportsWorkspace({
     );
   }, [testReportRows]);
 
-  // ---------------------------------------------------------------------------
   // 4. COURSE COMPARISON REPORT DATA (ADMIN)
-  // ---------------------------------------------------------------------------
   const coursesList = center.courses.length > 0 ? center.courses : DEFAULT_COURSES;
 
   const courseComparisonRows: CourseComparisonExportRow[] = useMemo(() => {
@@ -556,7 +580,7 @@ export function ReportsWorkspace({
       const grSubs = submissions.filter((s) => s.groupId === gr.id);
 
       const attended = grAtt.filter((a) => a.status === 'present' || a.status === 'late').length;
-      const attendancePct = grAtt.length > 0 ? Math.round((attended / grAtt.length) * 100) : 0;
+      const attendancePct = grAtt.length > 0 ? Math.round((attended / grAtt.length) * 100) : null;
       const averageGrade =
         grGrades.length > 0
           ? Math.round(grGrades.reduce((acc, g) => acc + g.score, 0) / grGrades.length)
@@ -580,11 +604,19 @@ export function ReportsWorkspace({
         averageTestPct: avgTestPct,
       };
     });
-  }, [groups, students, attendanceRecords, gradeRecords, submissions, selectedCourseFilter, activeTests, answerKeysMap]);
+  }, [
+    groups,
+    students,
+    attendanceRecords,
+    gradeRecords,
+    submissions,
+    selectedCourseFilter,
+    activeTests,
+    answerKeysMap,
+    t,
+  ]);
 
-  // ---------------------------------------------------------------------------
-  // EXPORT HANDLERS (EXCEL & PDF)
-  // ---------------------------------------------------------------------------
+  // EXPORT HANDLERS
   const handleExportExcel = async () => {
     setFeedback(null);
     setExportingType('excel');
@@ -603,7 +635,7 @@ export function ReportsWorkspace({
         await exportGroupReportToExcel({
           groupName: selectedGroup.name,
           course: selectedGroup.course,
-          monthLabel: groupMonthMode === 'all' ? 'Ҳамаи моҳҳо' : groupMonth,
+          monthLabel: groupMonthMode === 'all' ? t.reports.allMonths : groupMonth,
           rows: groupReportRows,
         });
       } else if (reportType === 'test' && selectedTest) {
@@ -613,14 +645,14 @@ export function ReportsWorkspace({
         });
       } else if (reportType === 'course') {
         await exportCourseReportToExcel({
-          courseLabel: selectedCourseFilter === 'all' ? 'Ҳамаи курсҳо' : selectedCourseFilter,
+          courseLabel: selectedCourseFilter === 'all' ? t.common.allCourses : selectedCourseFilter,
           rows: courseComparisonRows,
         });
       }
-      setFeedback({ type: 'success', text: 'Файли Excel (.xlsx) бо муваффақият содир карда шуд.' });
+      setFeedback({ type: 'success', text: `${t.common.exportExcel} — ${t.reports.exportReady}` });
     } catch (err) {
       console.error('Excel export error:', err);
-      setFeedback({ type: 'error', text: 'Ҳангоми содироти Excel хатогӣ ба амал омад.' });
+      setFeedback({ type: 'error', text: t.errors.unexpected });
     } finally {
       setExportingType(null);
     }
@@ -633,6 +665,7 @@ export function ReportsWorkspace({
       if (reportType === 'student' && targetStudent) {
         await exportStudentReportToPdf({
           centerName: center.name,
+          centerLogoUrl: center.logoUrl,
           studentName: targetStudent.fullName,
           groupName: targetStudent.groupName,
           course: targetStudent.course,
@@ -644,10 +677,11 @@ export function ReportsWorkspace({
       } else if (reportType === 'group' && selectedGroup) {
         await exportGroupReportToPdf({
           centerName: center.name,
+          centerLogoUrl: center.logoUrl,
           groupName: selectedGroup.name,
           course: selectedGroup.course,
           teacherName: selectedGroup.teacherName,
-          monthLabel: groupMonthMode === 'all' ? 'Ҳамаи моҳҳо' : groupMonth,
+          monthLabel: groupMonthMode === 'all' ? t.reports.allMonths : groupMonth,
           rows: groupReportRows,
         });
       } else if (reportType === 'test' && selectedTest) {
@@ -655,6 +689,7 @@ export function ReportsWorkspace({
           groups.find((g) => g.id === selectedTest.groupId)?.name ?? selectedTest.course;
         await exportTestReportToPdf({
           centerName: center.name,
+          centerLogoUrl: center.logoUrl,
           testTitle: selectedTest.title,
           course: selectedTest.course,
           groupName: grpName,
@@ -664,14 +699,15 @@ export function ReportsWorkspace({
       } else if (reportType === 'course') {
         await exportCourseReportToPdf({
           centerName: center.name,
-          courseLabel: selectedCourseFilter === 'all' ? 'Ҳамаи курсҳо' : selectedCourseFilter,
+          centerLogoUrl: center.logoUrl,
+          courseLabel: selectedCourseFilter === 'all' ? t.common.allCourses : selectedCourseFilter,
           rows: courseComparisonRows,
         });
       }
-      setFeedback({ type: 'success', text: 'Файли PDF бо ҳуруфи кириллӣ бо муваффақият содир шуд.' });
+      setFeedback({ type: 'success', text: `${t.common.exportPdf} — ${t.reports.exportReady}` });
     } catch (err) {
       console.error('PDF export error:', err);
-      setFeedback({ type: 'error', text: 'Ҳангоми содироти PDF хатогӣ ба амал омад.' });
+      setFeedback({ type: 'error', text: t.errors.unexpected });
     } finally {
       setExportingType(null);
     }
@@ -685,31 +721,34 @@ export function ReportsWorkspace({
 
   const reportTabs: { id: ReportType; label: string; icon: React.ReactNode }[] = [
     ...(role !== 'student'
-      ? [{ id: 'group' as ReportType, label: 'Ҳисоботи гурӯҳ', icon: <Layers className="w-4 h-4" /> }]
+      ? [{ id: 'group' as ReportType, label: t.reports.tabGroup, icon: <Layers className="w-4 h-4" /> }]
       : []),
-    { id: 'student', label: role === 'student' ? 'Ҳисоботи ман' : 'Ҳисоботи донишҷӯ', icon: <User className="w-4 h-4" /> },
+    {
+      id: 'student',
+      label: role === 'student' ? t.reports.tabMyReport : t.reports.tabStudent,
+      icon: <User className="w-4 h-4" />,
+    },
     ...(role !== 'student'
-      ? [{ id: 'test' as ReportType, label: 'Ҳисоботи тест', icon: <ClipboardList className="w-4 h-4" /> }]
+      ? [{ id: 'test' as ReportType, label: t.reports.tabTest, icon: <ClipboardList className="w-4 h-4" /> }]
       : []),
     ...(role === 'admin'
-      ? [{ id: 'course' as ReportType, label: 'Ҳисоботи курсҳо', icon: <BarChart3 className="w-4 h-4" /> }]
+      ? [{ id: 'course' as ReportType, label: t.reports.tabCourse, icon: <BarChart3 className="w-4 h-4" /> }]
       : []),
   ];
 
   return (
     <div className="space-y-6">
-      {/* Header & Export Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-            {role === 'student' ? 'Ҳисоботи пешрафти ман' : 'Ҳисоботҳо ва содирот'}
+            {role === 'student' ? t.reports.studentHeaderTitle : t.reports.staffHeaderTitle}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {role === 'student'
-              ? 'Натиҷаҳои инфиродӣ, давомот ва содирот ба Excel / PDF'
+              ? t.reports.studentHeaderSubtitle
               : role === 'teacher'
-              ? 'Ҳисоботи гурӯҳҳо, донишҷӯён ва тестҳои шумо'
-              : 'Таҳлили пурраи марказ аз рӯи донишҷӯ, гурӯҳ, тест ва курсҳо'}
+              ? t.reports.teacherHeaderSubtitle
+              : t.reports.adminHeaderSubtitle}
           </p>
         </div>
 
@@ -721,7 +760,7 @@ export function ReportsWorkspace({
             className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 disabled:opacity-50 whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            <span>{exportingType === 'excel' ? 'Содирот...' : 'Содирот ба Excel'}</span>
+            <span>{exportingType === 'excel' ? t.common.loading : t.common.exportExcel}</span>
           </button>
 
           <button
@@ -731,39 +770,48 @@ export function ReportsWorkspace({
             className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
           >
             <Download className="w-4 h-4" />
-            <span>{exportingType === 'pdf' ? 'Тайёркунии PDF...' : 'Содирот ба PDF'}</span>
+            <span>{exportingType === 'pdf' ? t.common.loading : t.common.exportPdf}</span>
           </button>
         </div>
       </div>
 
       {feedback && (
         <div
-          className={`p-4 rounded-xl border text-sm flex items-start gap-3 ${
+          className={`p-4 rounded-xl border text-sm flex items-start justify-between gap-3 ${
             feedback.type === 'success'
               ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
               : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
           }`}
         >
-          {feedback.type === 'success' ? (
-            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          ) : (
-            <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
-          )}
-          <span>{feedback.text}</span>
+          <div className="flex items-start gap-3">
+            {feedback.type === 'success' ? (
+              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
+            )}
+            <span>{feedback.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            aria-label={t.common.dismiss}
+            className="p-1 rounded-lg opacity-70 hover:opacity-100 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
-      {/* Report Type Segmented Switch (Admin & Teacher) */}
       {role !== 'student' && (
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/70 w-fit max-w-full">
-          {reportTabs.map((t) => {
-            const active = reportType === t.id;
+          {reportTabs.map((tabItem) => {
+            const active = reportType === tabItem.id;
             return (
               <button
-                key={t.id}
+                key={tabItem.id}
                 type="button"
                 onClick={() => {
-                  setReportType(t.id);
+                  setReportType(tabItem.id);
                   setFeedback(null);
                 }}
                 className={`min-h-[38px] inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
@@ -772,23 +820,21 @@ export function ReportsWorkspace({
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {t.icon}
-                <span>{t.label}</span>
+                {tabItem.icon}
+                <span>{tabItem.label}</span>
               </button>
             );
           })}
         </div>
       )}
 
-      {/* ==================================================================== */}
-      {/* 1. STUDENT REPORT                                                    */}
-      {/* ==================================================================== */}
+      {/* 1. STUDENT REPORT */}
       {reportType === 'student' && (
         <div className="space-y-6">
           {role !== 'student' && (
             <div className="max-w-md space-y-1">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                Донишҷӯро интихоб кунед
+                {t.reports.selectStudent}
               </label>
               <select
                 value={targetStudent?.id ?? ''}
@@ -796,7 +842,7 @@ export function ReportsWorkspace({
                 className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100"
               >
                 {students.length === 0 ? (
-                  <option value="">Донишҷӯ ёфт нашуд</option>
+                  <option value="">{t.reports.noStudentsFound}</option>
                 ) : (
                   students.map((st) => (
                     <option key={st.id} value={st.id}>
@@ -810,14 +856,13 @@ export function ReportsWorkspace({
 
           {!targetStudent ? (
             <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500">
-              Маълумоти донишҷӯ ёфт нашуд.
+              {t.reports.noStudentsFound}
             </div>
           ) : (
             <>
-              {/* Student Profile Summary + 4 KPIs */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Донишҷӯ ва курс</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{t.reports.studentAndCourse}</div>
                   <div className="text-base font-bold text-slate-900 dark:text-white truncate">
                     {targetStudent.fullName}
                   </div>
@@ -827,71 +872,69 @@ export function ReportsWorkspace({
                 </div>
 
                 <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Баҳои миёна</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{t.reports.avgGrade}</div>
                   <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-[#0943FF] dark:text-[#60A5FA]">
                     {studentAvgGrade !== null ? `${studentAvgGrade}` : '—'}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                    Аз 100 хол ({studentGradeList.length} баҳо)
+                    {t.reports.outOf100} ({studentGradeList.length})
                   </div>
                 </div>
 
                 <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Фоизи давомот</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{t.reports.attendancePct}</div>
                   <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-emerald-700 dark:text-emerald-400">
-                    {studentAttendancePct}%
+                    {studentAttendancePct !== null ? `${studentAttendancePct}%` : '—'}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                    {studentAttList.length} дарси қайдшуда
+                    {studentAttList.length} {t.reports.recordedLessons}
                   </div>
                 </div>
 
                 <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Тестҳо</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{t.student.testsLabel}</div>
                   <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                     {studentTestRows.length}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
-                    Тестҳои супоридашуда
+                    {t.reports.submittedTests}
                   </div>
                 </div>
               </div>
 
-              {/* Progress Line Chart */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Графикаи пешрафти баҳоҳо
+                    {t.reports.progressChartTitle}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Тағйирёбии баҳоҳои {targetStudent.fullName} аз рӯи санаи дарсҳо
+                    {targetStudent.fullName}
                   </p>
                 </div>
                 <ProgressLineChart grades={studentGradeList} />
               </div>
 
-              {/* Test Results Table */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
                 <div className="p-5 border-b border-slate-100 dark:border-slate-800">
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Рӯйхати натиҷаҳои тестҳо
+                    {t.reports.testResultsTitle}
                   </h2>
                 </div>
                 {studentTestRows.length === 0 ? (
                   <div className="p-8 text-center text-sm text-slate-500">
-                    Донишҷӯ ҳанӯз тесте насупоридааст.
+                    {t.reports.noTestsSubmitted}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-sm">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                          <th className="py-3 px-4 font-medium">Тест</th>
-                          <th className="py-3 px-4 font-medium">Курс</th>
-                          <th className="py-3 px-4 text-right font-medium">Хол</th>
-                          <th className="py-3 px-4 text-right font-medium">Фоиз</th>
-                          <th className="py-3 px-4 text-right font-medium">Вақти сарфшуда</th>
-                          <th className="py-3 px-4 font-medium">Ҳолат</th>
+                          <th className="py-3 px-4 font-medium">{t.reports.testCol}</th>
+                          <th className="py-3 px-4 font-medium">{t.reports.courseCol}</th>
+                          <th className="py-3 px-4 text-right font-medium">{t.reports.scoreCol}</th>
+                          <th className="py-3 px-4 text-right font-medium">{t.reports.percentCol}</th>
+                          <th className="py-3 px-4 text-right font-medium">{t.reports.timeSpentCol}</th>
+                          <th className="py-3 px-4 font-medium">{t.reports.statusCol}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -927,15 +970,13 @@ export function ReportsWorkspace({
         </div>
       )}
 
-      {/* ==================================================================== */}
-      {/* 2. GROUP REPORT (SORTABLE & FILTERABLE BY MONTH)                     */}
-      {/* ==================================================================== */}
+      {/* 2. GROUP REPORT */}
       {reportType === 'group' && role !== 'student' && (
         <div className="space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-5 space-y-1">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                Гурӯҳ
+                {t.admin.groupLabel}
               </label>
               <select
                 value={selectedGroup?.id ?? ''}
@@ -943,7 +984,7 @@ export function ReportsWorkspace({
                 className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100"
               >
                 {groups.length === 0 ? (
-                  <option value="">Гурӯҳ ёфт нашуд</option>
+                  <option value="">{t.admin.noGroupsFound}</option>
                 ) : (
                   groups.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -956,7 +997,7 @@ export function ReportsWorkspace({
 
             <div className="md:col-span-4 space-y-1">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                Филтри давра
+                {t.reports.periodFilter}
               </label>
               <div className="flex items-center gap-1 p-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] min-h-[44px]">
                 <button
@@ -968,7 +1009,7 @@ export function ReportsWorkspace({
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Ҳамаи моҳҳо
+                  {t.reports.allMonths}
                 </button>
                 <button
                   type="button"
@@ -979,14 +1020,14 @@ export function ReportsWorkspace({
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Аз рӯи моҳ
+                  {t.reports.byMonth}
                 </button>
               </div>
             </div>
 
             <div className="md:col-span-3 space-y-1">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                Моҳ
+                {t.reports.monthLabel}
               </label>
               <input
                 type="month"
@@ -1001,7 +1042,7 @@ export function ReportsWorkspace({
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
             {groupReportRows.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500">
-                Дар ин гурӯҳ донишҷӯ ёфт нашуд.
+                {t.teacher.noStudentsInGroup}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1014,18 +1055,18 @@ export function ReportsWorkspace({
                           onClick={() => toggleGroupSort('fullName')}
                           className="inline-flex items-center gap-1.5 font-medium hover:text-slate-900 dark:hover:text-white"
                         >
-                          <span>Донишҷӯ</span>
+                          <span>{t.roles.student}</span>
                           <ArrowUpDown className="w-3.5 h-3.5" />
                         </button>
                       </th>
-                      <th className="py-3 px-4 text-right font-medium">Дарсҳо</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.lessonsCol}</th>
                       <th className="py-3 px-4 text-right font-medium">
                         <button
                           type="button"
                           onClick={() => toggleGroupSort('averageGrade')}
                           className="inline-flex items-center gap-1.5 font-medium hover:text-slate-900 dark:hover:text-white ml-auto"
                         >
-                          <span>Баҳои миёна</span>
+                          <span>{t.reports.avgGrade}</span>
                           <ArrowUpDown className="w-3.5 h-3.5" />
                         </button>
                       </th>
@@ -1035,7 +1076,7 @@ export function ReportsWorkspace({
                           onClick={() => toggleGroupSort('attendancePct')}
                           className="inline-flex items-center gap-1.5 font-medium hover:text-slate-900 dark:hover:text-white ml-auto"
                         >
-                          <span>Давомот (%)</span>
+                          <span>{t.reports.attendancePct}</span>
                           <ArrowUpDown className="w-3.5 h-3.5" />
                         </button>
                       </th>
@@ -1045,7 +1086,7 @@ export function ReportsWorkspace({
                           onClick={() => toggleGroupSort('lastTestPct')}
                           className="inline-flex items-center gap-1.5 font-medium hover:text-slate-900 dark:hover:text-white ml-auto"
                         >
-                          <span>Тести охирин</span>
+                          <span>{t.reports.lastTestCol}</span>
                           <ArrowUpDown className="w-3.5 h-3.5" />
                         </button>
                       </th>
@@ -1064,7 +1105,7 @@ export function ReportsWorkspace({
                           {row.averageGrade !== null ? `${row.averageGrade}/100` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-tabular font-bold text-emerald-700 dark:text-emerald-400">
-                          {row.attendancePct}%
+                          {row.attendancePct !== null ? `${row.attendancePct}%` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-tabular text-[#0943FF] dark:text-[#60A5FA] font-semibold">
                           {row.lastTestScoreLabel}
@@ -1079,15 +1120,13 @@ export function ReportsWorkspace({
         </div>
       )}
 
-      {/* ==================================================================== */}
-      {/* 3. TEST REPORT (SCORE, %, TIME SPENT, WRONG QUESTIONS)               */}
-      {/* ==================================================================== */}
+      {/* 3. TEST REPORT */}
       {reportType === 'test' && role !== 'student' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
             <div className="md:col-span-7 space-y-1">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                Тестро интихоб кунед
+                {t.reports.selectTest}
               </label>
               <select
                 value={selectedTest?.id ?? ''}
@@ -1095,11 +1134,11 @@ export function ReportsWorkspace({
                 className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100"
               >
                 {activeTests.length === 0 ? (
-                  <option value="">Тест ёфт нашуд</option>
+                  <option value="">{t.common.noData}</option>
                 ) : (
-                  activeTests.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title} ({t.course})
+                  activeTests.map((tst) => (
+                    <option key={tst.id} value={tst.id}>
+                      {tst.title} ({tst.course})
                     </option>
                   ))
                 )}
@@ -1109,10 +1148,16 @@ export function ReportsWorkspace({
             {selectedTest && (
               <div className="md:col-span-5 flex items-center justify-between gap-4 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] min-h-[44px] text-xs">
                 <span className="text-slate-500 dark:text-slate-400">
-                  Супоридашуда: <strong className="font-mono-tabular text-slate-900 dark:text-white">{testReportRows.length}</strong>
+                  {t.reports.submittedCountLabel}{' '}
+                  <strong className="font-mono-tabular text-slate-900 dark:text-white">
+                    {testReportRows.length}
+                  </strong>
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
-                  Натиҷаи миёна: <strong className="font-mono-tabular text-[#0943FF] dark:text-[#60A5FA]">{testAveragePct}%</strong>
+                  {t.reports.avgResultLabel}{' '}
+                  <strong className="font-mono-tabular text-[#0943FF] dark:text-[#60A5FA]">
+                    {testAveragePct}%
+                  </strong>
                 </span>
               </div>
             )}
@@ -1121,19 +1166,19 @@ export function ReportsWorkspace({
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
             {testReportRows.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500">
-                Барои ин тест ҳанӯз супориш сабт нашудааст.
+                {t.reports.noTestSubmissions}
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                      <th className="py-3 px-4 font-medium">Донишҷӯ</th>
-                      <th className="py-3 px-4 text-right font-medium">Хол</th>
-                      <th className="py-3 px-4 text-right font-medium">Фоиз</th>
-                      <th className="py-3 px-4 text-right font-medium">Вақти сарфшуда</th>
-                      <th className="py-3 px-4 font-medium">Ҳолат</th>
-                      <th className="py-3 px-4 text-right font-medium">Хатоҳо</th>
+                      <th className="py-3 px-4 font-medium">{t.roles.student}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.scoreCol}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.percentCol}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.timeSpentCol}</th>
+                      <th className="py-3 px-4 font-medium">{t.reports.statusCol}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.errorsCol}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1165,13 +1210,12 @@ export function ReportsWorkspace({
             )}
           </div>
 
-          {/* Wrong Questions with Correct Answers per Student */}
           {testReportRows.some((r) => r.wrongQuestions.length > 0) && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-5">
               <div className="flex items-center gap-2">
                 <FileText className="w-4 h-4 text-[#0943FF] dark:text-[#60A5FA]" />
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Саволҳои нодуруст ва ҷавобҳои дуруст
+                  {t.reports.wrongQuestionsTitle}
                 </h2>
               </div>
 
@@ -1188,7 +1232,7 @@ export function ReportsWorkspace({
                           {row.studentName}
                         </span>
                         <span className="text-xs font-mono-tabular text-red-600 dark:text-red-400 font-semibold">
-                          {row.wrongQuestions.length} саволи нодуруст
+                          {row.wrongQuestions.length} {t.reports.wrongCountSuffix}
                         </span>
                       </div>
 
@@ -1202,10 +1246,14 @@ export function ReportsWorkspace({
                               </span>
                             </div>
                             <div className="pl-5 text-slate-600 dark:text-slate-400">
-                              Ҷавоби донишҷӯ: <span className="text-red-700 dark:text-red-400 font-medium">{w.studentAnswer}</span>
+                              {t.student.yourAnswer}{' '}
+                              <span className="text-red-700 dark:text-red-400 font-medium">
+                                {w.studentAnswer}
+                              </span>
                             </div>
                             <div className="pl-5 text-emerald-700 dark:text-emerald-400">
-                              Ҷавоби дуруст: <span className="font-semibold">{w.correctAnswer}</span>
+                              {t.student.correctAnswer}{' '}
+                              <span className="font-semibold">{w.correctAnswer}</span>
                             </div>
                           </div>
                         ))}
@@ -1218,21 +1266,19 @@ export function ReportsWorkspace({
         </div>
       )}
 
-      {/* ==================================================================== */}
-      {/* 4. COURSE COMPARISON REPORT (ADMIN ONLY)                             */}
-      {/* ==================================================================== */}
+      {/* 4. COURSE COMPARISON REPORT (ADMIN ONLY) */}
       {reportType === 'course' && role === 'admin' && (
         <div className="space-y-6">
           <div className="max-w-xs space-y-1">
             <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-              Курсро интихоб кунед
+              {t.reports.selectCourse}
             </label>
             <select
               value={selectedCourseFilter}
               onChange={(e) => setSelectedCourseFilter(e.target.value)}
               className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100"
             >
-              <option value="all">Ҳамаи курсҳо</option>
+              <option value="all">{t.common.allCourses}</option>
               {coursesList.map((c) => (
                 <option key={c} value={c}>
                   {c}
@@ -1246,10 +1292,10 @@ export function ReportsWorkspace({
               <BookOpen className="w-4 h-4 text-[#0943FF] dark:text-[#60A5FA]" />
               <div>
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Муқоисаи гурӯҳҳо аз рӯи баҳо ва давомот
+                  {t.reports.courseChartTitle}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Диаграммаи муқоисавии гурӯҳҳои фаъол дар марказ
+                  {t.reports.courseChartSubtitle}
                 </p>
               </div>
             </div>
@@ -1259,20 +1305,20 @@ export function ReportsWorkspace({
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
             {courseComparisonRows.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500">
-                Гурӯҳҳо ёфт нашуданд.
+                {t.admin.noGroupsFound}
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                      <th className="py-3 px-4 font-medium">Гурӯҳ</th>
-                      <th className="py-3 px-4 font-medium">Курс</th>
-                      <th className="py-3 px-4 font-medium">Омӯзгор</th>
-                      <th className="py-3 px-4 text-right font-medium">Донишҷӯён</th>
-                      <th className="py-3 px-4 text-right font-medium">Баҳои миёна</th>
-                      <th className="py-3 px-4 text-right font-medium">Давомот (%)</th>
-                      <th className="py-3 px-4 text-right font-medium">Миёнаи тест</th>
+                      <th className="py-3 px-4 font-medium">{t.reports.groupCol}</th>
+                      <th className="py-3 px-4 font-medium">{t.reports.courseCol}</th>
+                      <th className="py-3 px-4 font-medium">{t.admin.teacherLabel}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.admin.tabStudents}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.avgGrade}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.attendancePct}</th>
+                      <th className="py-3 px-4 text-right font-medium">{t.reports.avgTestCol}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1294,7 +1340,7 @@ export function ReportsWorkspace({
                           {row.averageGrade !== null ? `${row.averageGrade}/100` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-tabular font-bold text-emerald-700 dark:text-emerald-400">
-                          {row.attendancePct}%
+                          {row.attendancePct !== null ? `${row.attendancePct}%` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono-tabular font-semibold text-[#0943FF] dark:text-[#60A5FA]">
                           {row.averageTestPct !== null ? `${row.averageTestPct}%` : '—'}

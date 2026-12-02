@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   collection,
-  deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   query,
   serverTimestamp,
@@ -12,47 +12,72 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  LayoutDashboard,
-  Users,
-  UserCheck,
-  Layers,
+  AlertCircle,
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  BarChart3,
+  Bell,
+  BookOpenCheck,
+  CheckCircle2,
   ClipboardCheck,
+  Database,
+  History,
+  KeyRound,
+  Layers,
+  LayoutDashboard,
+  MoreHorizontal,
+  Pencil,
   Plus,
   Search,
-  Pencil,
+  Settings,
   Trash2,
+  UserCheck,
+  Users,
   X,
-  Database,
-  CheckCircle2,
-  AlertCircle,
-  ArrowLeft,
-  BookOpenCheck,
-  BarChart3,
 } from 'lucide-react';
+import { buildFirestoreErrorInfo, db, OperationType } from '../firebase';
 import {
-  db,
-  createSecondaryAuthUser,
-  generateInviteCode,
-  OperationType,
-  handleFirestoreError,
-} from '../firebase';
-import {
+  AttendanceRecord,
+  AuditLogEntry,
+  BLUEPRINT_LIMITS,
   Center,
+  CenterNotification,
+  DEFAULT_COURSES,
+  GradeRecord,
   Group,
   Student,
   Teacher,
   TestSubmission,
   UserAccount,
-  DEFAULT_COURSES,
-  BLUEPRINT_LIMITS,
+  WeeklyTest,
 } from '../types';
 import { CourseChart } from './CourseChart';
 import { AdminJournalView } from './AdminJournalView';
 import { ReportsWorkspace } from './ReportsWorkspace';
 import { HamkorLogo } from './HamkorLogo';
-import { seedCambridgeDemoData, DEMO_DEFAULT_PASSWORD } from '../utils/demoData';
+import { seedCambridgeDemoData } from '../utils/demoData';
+import { useTranslation } from '../i18n/LanguageContext';
+import {
+  callCreateCenterUser,
+  callResetUserTempPassword,
+  extractCloudFunctionError,
+} from '../services/cloudFunctions';
+import { daysRemainingUntilPurge, logAuditEvent } from '../utils/auditLog';
+import { formatLocalDateTime, toTimestampMillis } from '../utils/date';
+import { TempPasswordModal } from './TempPasswordModal';
+import { ConfirmArchiveModal } from './ConfirmArchiveModal';
 
-type AdminTab = 'dashboard' | 'students' | 'teachers' | 'groups' | 'journal' | 'reports' | 'results';
+type AdminTab =
+  | 'dashboard'
+  | 'students'
+  | 'teachers'
+  | 'groups'
+  | 'journal'
+  | 'reports'
+  | 'results'
+  | 'archive'
+  | 'settings';
 
 interface AdminPanelProps {
   currentUser: UserAccount;
@@ -60,24 +85,45 @@ interface AdminPanelProps {
   onBackToSuperAdmin?: () => void;
 }
 
+function formatAuditTime(ts: unknown): string {
+  return formatLocalDateTime(ts);
+}
+
 export function AdminPanel({
   currentUser,
   center,
   onBackToSuperAdmin,
 }: AdminPanelProps) {
+  const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
-  const [students, setStudents] = useState<Student[]>([]);
-  const [teachers, setTeachers] = useState<Teacher[]>([]);
-  const [groups, setGroups] = useState<Group[]>([]);
-  const [submissions, setSubmissions] = useState<TestSubmission[]>([]);
+
+  const [allStudents, setAllStudents] = useState<Student[]>([]);
+  const [allTeachers, setAllTeachers] = useState<Teacher[]>([]);
+  const [allGroups, setAllGroups] = useState<Group[]>([]);
+  const [allTests, setAllTests] = useState<WeeklyTest[]>([]);
+  const [allAttendance, setAllAttendance] = useState<AttendanceRecord[]>([]);
+  const [allGrades, setAllGrades] = useState<GradeRecord[]>([]);
+  const [allSubmissions, setAllSubmissions] = useState<TestSubmission[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [platformNotices, setPlatformNotices] = useState<CenterNotification[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [courseFilter, setCourseFilter] = useState<string>('all');
+  const [selectedTestFilter, setSelectedTestFilter] = useState<string>('all');
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [resettingUid, setResettingUid] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
+  } | null>(null);
+
+  // One-time temp password modal
+  const [tempPwdModal, setTempPwdModal] = useState<{
+    fullName?: string;
+    email: string;
+    tempPassword: string;
   } | null>(null);
 
   // Student modal state
@@ -87,9 +133,9 @@ export function AdminPanel({
   const [stEmail, setStEmail] = useState('');
   const [stPhone, setStPhone] = useState('');
   const [stGroupId, setStGroupId] = useState('');
-  const [stPassword, setStPassword] = useState(DEMO_DEFAULT_PASSWORD);
-  const [stUidInput, setStUidInput] = useState('');
   const [savingStudent, setSavingStudent] = useState(false);
+  const [studentModalError, setStudentModalError] = useState<string | null>(null);
+  const [archivedStudentGroupWarning, setArchivedStudentGroupWarning] = useState(false);
 
   // Teacher modal state
   const [teacherModalOpen, setTeacherModalOpen] = useState(false);
@@ -98,9 +144,8 @@ export function AdminPanel({
   const [trEmail, setTrEmail] = useState('');
   const [trPhone, setTrPhone] = useState('');
   const [trCourses, setTrCourses] = useState<string[]>(['English']);
-  const [trPassword, setTrPassword] = useState(DEMO_DEFAULT_PASSWORD);
-  const [trUidInput, setTrUidInput] = useState('');
   const [savingTeacher, setSavingTeacher] = useState(false);
+  const [teacherModalError, setTeacherModalError] = useState<string | null>(null);
 
   // Group modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -110,27 +155,40 @@ export function AdminPanel({
   const [grTeacherId, setGrTeacherId] = useState('');
   const [grSchedule, setGrSchedule] = useState('');
   const [savingGroup, setSavingGroup] = useState(false);
+  const [groupModalError, setGroupModalError] = useState<string | null>(null);
 
-  // Confirm delete state
-  const [deleteConfirm, setDeleteConfirm] = useState<{
+  // Confirm soft-delete state
+  const [archiveConfirm, setArchiveConfirm] = useState<{
     kind: 'student' | 'teacher' | 'group';
     id: string;
     label: string;
   } | null>(null);
+  const [archivingBusy, setArchivingBusy] = useState(false);
 
   const coursesList = center.courses.length > 0 ? center.courses : DEFAULT_COURSES;
 
   useEffect(() => {
     setLoading(true);
+    const logListenerErr = (err: unknown, path: string) => {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, path))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    };
+
     const unsubStudents = onSnapshot(
       query(collection(db, 'students'), where('centerId', '==', center.id)),
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Student);
         list.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        setStudents(list);
+        setAllStudents(list);
         setLoading(false);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'students')
+      (err) => {
+        setLoading(false);
+        logListenerErr(err, 'students');
+      }
     );
 
     const unsubTeachers = onSnapshot(
@@ -138,9 +196,9 @@ export function AdminPanel({
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Teacher);
         list.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        setTeachers(list);
+        setAllTeachers(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'teachers')
+      (err) => logListenerErr(err, 'teachers')
     );
 
     const unsubGroups = onSnapshot(
@@ -148,26 +206,179 @@ export function AdminPanel({
       (snap) => {
         const list = snap.docs.map((d) => d.data() as Group);
         list.sort((a, b) => a.name.localeCompare(b.name));
-        setGroups(list);
+        setAllGroups(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'groups')
+      (err) => logListenerErr(err, 'groups')
+    );
+
+    const unsubTests = onSnapshot(
+      query(collection(db, 'tests'), where('centerId', '==', center.id)),
+      (snap) => setAllTests(snap.docs.map((d) => d.data() as WeeklyTest)),
+      (err) => logListenerErr(err, 'tests')
+    );
+
+    const unsubAttendance = onSnapshot(
+      query(collection(db, 'attendance'), where('centerId', '==', center.id)),
+      (snap) => setAllAttendance(snap.docs.map((d) => d.data() as AttendanceRecord)),
+      (err) => logListenerErr(err, 'attendance')
+    );
+
+    const unsubGrades = onSnapshot(
+      query(collection(db, 'grades'), where('centerId', '==', center.id)),
+      (snap) => setAllGrades(snap.docs.map((d) => d.data() as GradeRecord)),
+      (err) => logListenerErr(err, 'grades')
     );
 
     const unsubSubs = onSnapshot(
       query(collection(db, 'test_submissions'), where('centerId', '==', center.id)),
       (snap) => {
-        setSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
+        setAllSubmissions(snap.docs.map((d) => d.data() as TestSubmission));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'test_submissions')
+      (err) => logListenerErr(err, 'test_submissions')
+    );
+
+    const unsubAudit = onSnapshot(
+      query(collection(db, 'auditLog'), where('centerId', '==', center.id)),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as AuditLogEntry);
+        list.sort(
+          (a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt)
+        );
+        setAuditLogs(list.slice(0, 120));
+      },
+      () => {}
+    );
+
+    const unsubNotices = onSnapshot(
+      query(collection(db, 'center_notifications'), where('centerId', '==', center.id)),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as CenterNotification);
+        list.sort(
+          (a, b) => toTimestampMillis(b.createdAt) - toTimestampMillis(a.createdAt)
+        );
+        setPlatformNotices(list);
+      },
+      (err) => {
+        console.error(
+          'Firestore Error:',
+          JSON.stringify(buildFirestoreErrorInfo(err, OperationType.LIST, 'center_notifications'))
+        );
+      }
     );
 
     return () => {
       unsubStudents();
       unsubTeachers();
       unsubGroups();
+      unsubTests();
+      unsubAttendance();
+      unsubGrades();
       unsubSubs();
+      unsubAudit();
+      unsubNotices();
     };
-  }, [center.id]);
+  }, [center.id, t.errors.noPermission]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (studentModalOpen && !savingStudent) {
+        setStudentModalOpen(false);
+      } else if (teacherModalOpen && !savingTeacher) {
+        setTeacherModalOpen(false);
+      } else if (groupModalOpen && !savingGroup) {
+        setGroupModalOpen(false);
+      } else if (mobileMoreOpen) {
+        setMobileMoreOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    studentModalOpen,
+    savingStudent,
+    teacherModalOpen,
+    savingTeacher,
+    groupModalOpen,
+    savingGroup,
+    mobileMoreOpen,
+  ]);
+
+  // Active subsets (backward-compatible: archived !== true)
+  const students = useMemo(
+    () => allStudents.filter((s) => s.archived !== true),
+    [allStudents]
+  );
+  const teachers = useMemo(
+    () => allTeachers.filter((tr) => tr.archived !== true),
+    [allTeachers]
+  );
+  const groups = useMemo(
+    () => allGroups.filter((g) => g.archived !== true),
+    [allGroups]
+  );
+  const activeTests = useMemo(
+    () =>
+      [...allTests.filter((tst) => tst.archived !== true)].sort(
+        (a, b) =>
+          toTimestampMillis(b.publishedAt ?? b.createdAt) -
+          toTimestampMillis(a.publishedAt ?? a.createdAt)
+      ),
+    [allTests]
+  );
+  const submissions = useMemo(
+    () =>
+      [...allSubmissions.filter((s) => s.archived !== true)].sort(
+        (a, b) =>
+          toTimestampMillis(b.submittedAt ?? b.gradedAt) -
+          toTimestampMillis(a.submittedAt ?? a.gradedAt)
+      ),
+    [allSubmissions]
+  );
+
+  // Archived subsets for Archive tab
+  const archivedStudents = useMemo(
+    () => allStudents.filter((s) => s.archived === true),
+    [allStudents]
+  );
+  const archivedTeachers = useMemo(
+    () => allTeachers.filter((tr) => tr.archived === true),
+    [allTeachers]
+  );
+  const archivedGroups = useMemo(
+    () => allGroups.filter((g) => g.archived === true),
+    [allGroups]
+  );
+  const archivedTests = useMemo(
+    () => allTests.filter((tst) => tst.archived === true),
+    [allTests]
+  );
+  const archivedJournalEntries = useMemo(() => {
+    const map = new Map<string, { id: string; studentName: string; date: string; deletedAt: unknown }>();
+    allAttendance
+      .filter((a) => a.archived === true)
+      .forEach((a) => {
+        map.set(a.id, {
+          id: a.id,
+          studentName: a.studentName,
+          date: a.date,
+          deletedAt: a.deletedAt,
+        });
+      });
+    allGrades
+      .filter((g) => g.archived === true)
+      .forEach((g) => {
+        if (!map.has(g.id)) {
+          map.set(g.id, {
+            id: g.id,
+            studentName: g.studentName,
+            date: g.date,
+            deletedAt: g.deletedAt,
+          });
+        }
+      });
+    return Array.from(map.values()).sort((a, b) => b.date.localeCompare(a.date));
+  }, [allAttendance, allGrades]);
 
   // Dashboard metrics
   const averageTestScore = useMemo(() => {
@@ -202,14 +413,13 @@ export function AdminPanel({
 
   const filteredTeachers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return teachers.filter((t) => {
-      const matchesCourse =
-        courseFilter === 'all' || t.courses.includes(courseFilter);
+    return teachers.filter((tr) => {
+      const matchesCourse = courseFilter === 'all' || tr.courses.includes(courseFilter);
       const matchesQuery =
         !q ||
-        t.fullName.toLowerCase().includes(q) ||
-        t.email.toLowerCase().includes(q) ||
-        t.phone.toLowerCase().includes(q);
+        tr.fullName.toLowerCase().includes(q) ||
+        tr.email.toLowerCase().includes(q) ||
+        tr.phone.toLowerCase().includes(q);
       return matchesCourse && matchesQuery;
     });
   }, [teachers, searchQuery, courseFilter]);
@@ -231,81 +441,103 @@ export function AdminPanel({
     const q = searchQuery.trim().toLowerCase();
     return submissions.filter((s) => {
       const matchesCourse = courseFilter === 'all' || s.course === courseFilter;
+      const matchesTest = selectedTestFilter === 'all' || s.testId === selectedTestFilter;
       const matchesQuery =
         !q ||
         s.studentName.toLowerCase().includes(q) ||
         s.testTitle.toLowerCase().includes(q);
-      return matchesCourse && matchesQuery;
+      return matchesCourse && matchesTest && matchesQuery;
     });
-  }, [submissions, searchQuery, courseFilter]);
+  }, [submissions, searchQuery, courseFilter, selectedTestFilter]);
 
-  // Seed Demo Data
   const handleSeedDemo = async () => {
     setSeeding(true);
     setFeedback(null);
     try {
       const res = await seedCambridgeDemoData(currentUser.uid);
-      if (res.emailPasswordDisabled) {
-        setFeedback({
-          type: 'success',
-          text: 'Маълумоти намунавӣ (3 омӯзгор, 6 гурӯҳ, 8 донишҷӯ, 5 тест) бор карда шуд. Эзоҳ: барои воридшавии корбарони нав дар Firebase Console усули Email/Password-ро фаъол созед.',
-        });
-      } else {
-        setFeedback({
-          type: 'success',
-          text: `Маълумоти намунавӣ бор карда шуд (${res.createdAuthUsers} ҳисоби нави корбарӣ эҷод шуд).`,
-        });
-      }
+      setFeedback({
+        type: 'success',
+        text: res.emailPasswordDisabled
+          ? t.auth.emailDisabledError
+          : `${t.superAdmin.seedDemoBtn}: ${res.createdAuthUsers}`,
+      });
+    } catch (err) {
+      console.error('Seed demo error:', err);
+      setFeedback({ type: 'error', text: t.errors.unexpected });
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleResetUserTempPassword = async (uid: string, fullName: string, email: string) => {
+    setResettingUid(uid);
+    setFeedback(null);
+    try {
+      const res = await callResetUserTempPassword(uid);
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'reset_password',
+        entityType: 'user',
+        entityId: uid,
+        entityName: fullName,
+      });
+      setTempPwdModal({
+        fullName: res.fullName || fullName,
+        email: res.email || email,
+        tempPassword: res.tempPassword,
+      });
+    } catch (err) {
+      const parsed = extractCloudFunctionError(err);
+      setFeedback({ type: 'error', text: parsed.message || t.errors.unexpected });
+    } finally {
+      setResettingUid(null);
     }
   };
 
   // Student CRUD
   const openAddStudent = () => {
     setEditingStudent(null);
+    setStudentModalError(null);
+    setArchivedStudentGroupWarning(false);
     setStFullName('');
     setStEmail('');
-    setStPhone('+992 ');
+    setStPhone('');
     setStGroupId(groups[0]?.id ?? '');
-    setStPassword(DEMO_DEFAULT_PASSWORD);
-    setStUidInput('');
     setStudentModalOpen(true);
   };
 
   const openEditStudent = (st: Student) => {
     setEditingStudent(st);
+    setStudentModalError(null);
+    const hasActiveGroup = groups.some((g) => g.id === st.groupId);
+    setArchivedStudentGroupWarning(!hasActiveGroup);
     setStFullName(st.fullName);
     setStEmail(st.email);
     setStPhone(st.phone);
-    setStGroupId(st.groupId);
-    setStUidInput('');
+    setStGroupId(hasActiveGroup ? st.groupId : groups[0]?.id ?? '');
     setStudentModalOpen(true);
   };
 
   const handleSaveStudent = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
+    setStudentModalError(null);
 
     const fullName = stFullName.trim().slice(0, BLUEPRINT_LIMITS.NAME_MAX);
     const email = stEmail.trim().toLowerCase().slice(0, BLUEPRINT_LIMITS.EMAIL_MAX);
     const phone = stPhone.trim().slice(0, BLUEPRINT_LIMITS.PHONE_MAX);
     const selectedGroup = groups.find((g) => g.id === stGroupId);
-    const manualUid = stUidInput.trim();
 
-    if (fullName.length < 2 || !email.includes('@') || !selectedGroup) {
-      setFeedback({
-        type: 'error',
-        text: 'Лутфан ному насаб, почтаи дуруст ва гурӯҳро интихоб намоед.',
-      });
+    if (fullName.length < 2) {
+      setStudentModalError(t.auth.invalidFullName);
       return;
     }
-
-    if (manualUid && !/^[a-zA-Z0-9_-]{4,128}$/.test(manualUid)) {
-      setFeedback({
-        type: 'error',
-        text: 'Формати Firebase UID нодуруст аст.',
-      });
+    if (!selectedGroup) {
+      setStudentModalError(t.auth.selectGroupRequired);
+      return;
+    }
+    if (email && !email.includes('@')) {
+      setStudentModalError(t.auth.invalidEmailFormat);
       return;
     }
 
@@ -328,90 +560,36 @@ export function AdminPanel({
             updatedAt: serverTimestamp(),
           });
         }
-        setFeedback({ type: 'success', text: `Маълумоти ${fullName} навсозӣ шуд.` });
+        setFeedback({ type: 'success', text: `${fullName} — ${t.common.save}` });
+        setStudentModalOpen(false);
       } else {
-        if (!manualUid && stPassword.length < 6) {
-          setFeedback({ type: 'error', text: 'Рамзи муваққатӣ бояд ҳадди ақал 6 аломат бошад.' });
-          setSavingStudent(false);
-          return;
-        }
-
-        const studentId = `student_${Date.now()}`;
-        let resolvedUid: string | null = manualUid || null;
-        let alreadyExisted = false;
-        let inviteCodeCreated: string | null = null;
-
-        if (!resolvedUid) {
-          const authRes = await createSecondaryAuthUser(email, stPassword);
-          resolvedUid = authRes.uid;
-          alreadyExisted = Boolean(authRes.alreadyExisted);
-
-          if (!resolvedUid && authRes.errorCode === 'auth/email-already-in-use') {
-            inviteCodeCreated = generateInviteCode('ST');
-          }
-        }
-
-        const batch = writeBatch(db);
-        const recordUid = resolvedUid ?? `pending_${studentId}`;
-        batch.set(doc(db, 'students', studentId), {
-          id: studentId,
+        const res = await callCreateCenterUser({
+          role: 'student',
           centerId: center.id,
-          uid: recordUid,
           fullName,
-          email,
+          ...(email ? { email } : {}),
           phone,
           groupId: selectedGroup.id,
-          groupName: selectedGroup.name,
-          course: selectedGroup.course,
-          teacherUid: selectedGroup.teacherUid,
-          isActive: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
         });
-
-        if (resolvedUid) {
-          batch.set(doc(db, 'users', resolvedUid), {
-            uid: resolvedUid,
-            email,
-            fullName,
-            phone,
-            role: 'student',
-            centerId: center.id,
-            isActive: true,
-            mustChangePassword: !manualUid && !alreadyExisted,
-            linkedRecordId: studentId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else if (inviteCodeCreated) {
-          batch.set(doc(db, 'auth_invites', inviteCodeCreated), {
-            inviteCode: inviteCodeCreated,
-            centerId: center.id,
-            centerName: center.name,
-            role: 'student',
-            fullName,
-            targetEmail: email,
-            linkedRecordId: studentId,
-            used: false,
-            createdBy: currentUser.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await batch.commit();
-        setFeedback({
-          type: 'success',
-          text: resolvedUid
-            ? `Донишҷӯ ${fullName} илова ва ба марказ пайваст карда шуд.`
-            : inviteCodeCreated
-              ? `Донишҷӯ ${fullName} сабт шуд. Азбаски ин почта аллакай дар Firebase Auth ҳаст, рамзи пайвастшавӣ сохта шуд: ${inviteCodeCreated}`
-              : `Донишҷӯ ${fullName} ба рӯйхат сабт шуд (дар Firebase Console Email/Password-ро фаъол кунед).`,
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'create_user',
+          entityType: 'student',
+          entityId: res.recordId,
+          entityName: fullName,
+          details: res.email,
+        });
+        setStudentModalOpen(false);
+        setTempPwdModal({
+          fullName,
+          email: res.email,
+          tempPassword: res.tempPassword,
         });
       }
-      setStudentModalOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'students');
+      const parsed = extractCloudFunctionError(err);
+      setStudentModalError(parsed.message || t.errors.unexpected);
     } finally {
       setSavingStudent(false);
     }
@@ -420,22 +598,21 @@ export function AdminPanel({
   // Teacher CRUD
   const openAddTeacher = () => {
     setEditingTeacher(null);
+    setTeacherModalError(null);
     setTrFullName('');
     setTrEmail('');
-    setTrPhone('+992 ');
+    setTrPhone('');
     setTrCourses([coursesList[0] ?? 'English']);
-    setTrPassword(DEMO_DEFAULT_PASSWORD);
-    setTrUidInput('');
     setTeacherModalOpen(true);
   };
 
   const openEditTeacher = (tr: Teacher) => {
     setEditingTeacher(tr);
+    setTeacherModalError(null);
     setTrFullName(tr.fullName);
     setTrEmail(tr.email);
     setTrPhone(tr.phone);
     setTrCourses(tr.courses);
-    setTrUidInput('');
     setTeacherModalOpen(true);
   };
 
@@ -451,26 +628,22 @@ export function AdminPanel({
 
   const handleSaveTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
+    setTeacherModalError(null);
 
     const fullName = trFullName.trim().slice(0, BLUEPRINT_LIMITS.NAME_MAX);
     const email = trEmail.trim().toLowerCase().slice(0, BLUEPRINT_LIMITS.EMAIL_MAX);
     const phone = trPhone.trim().slice(0, BLUEPRINT_LIMITS.PHONE_MAX);
-    const manualUid = trUidInput.trim();
 
-    if (fullName.length < 2 || !email.includes('@') || trCourses.length === 0) {
-      setFeedback({
-        type: 'error',
-        text: 'Лутфан ному насаб, почта ва ҳадди ақал як фанро интихоб кунед.',
-      });
+    if (fullName.length < 2) {
+      setTeacherModalError(t.auth.invalidFullName);
       return;
     }
-
-    if (manualUid && !/^[a-zA-Z0-9_-]{4,128}$/.test(manualUid)) {
-      setFeedback({
-        type: 'error',
-        text: 'Формати Firebase UID нодуруст аст.',
-      });
+    if (trCourses.length === 0) {
+      setTeacherModalError(t.auth.selectCourseRequired);
+      return;
+    }
+    if (email && !email.includes('@')) {
+      setTeacherModalError(t.auth.invalidEmailFormat);
       return;
     }
 
@@ -491,95 +664,43 @@ export function AdminPanel({
             updatedAt: serverTimestamp(),
           });
         }
-        // Sync teacherName on linked groups
-        for (const grp of groups.filter((g) => g.teacherId === editingTeacher.id)) {
+        for (const grp of allGroups.filter((g) => g.teacherId === editingTeacher.id)) {
           batch.update(doc(db, 'groups', grp.id), {
             teacherName: fullName,
             updatedAt: serverTimestamp(),
           });
         }
         await batch.commit();
-        setFeedback({ type: 'success', text: `Маълумоти омӯзгор ${fullName} навсозӣ шуд.` });
+        setFeedback({ type: 'success', text: `${fullName} — ${t.common.save}` });
+        setTeacherModalOpen(false);
       } else {
-        if (!manualUid && trPassword.length < 6) {
-          setFeedback({ type: 'error', text: 'Рамзи муваққатӣ бояд ҳадди ақал 6 аломат бошад.' });
-          setSavingTeacher(false);
-          return;
-        }
-
-        const teacherId = `teacher_${Date.now()}`;
-        let resolvedUid: string | null = manualUid || null;
-        let alreadyExisted = false;
-        let inviteCodeCreated: string | null = null;
-
-        if (!resolvedUid) {
-          const authRes = await createSecondaryAuthUser(email, trPassword);
-          resolvedUid = authRes.uid;
-          alreadyExisted = Boolean(authRes.alreadyExisted);
-
-          if (!resolvedUid && authRes.errorCode === 'auth/email-already-in-use') {
-            inviteCodeCreated = generateInviteCode('TR');
-          }
-        }
-
-        const batch = writeBatch(db);
-        const recordUid = resolvedUid ?? `pending_${teacherId}`;
-        batch.set(doc(db, 'teachers', teacherId), {
-          id: teacherId,
+        const res = await callCreateCenterUser({
+          role: 'teacher',
           centerId: center.id,
-          uid: recordUid,
           fullName,
-          email,
+          ...(email ? { email } : {}),
           phone,
           courses: trCourses,
-          isActive: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
         });
-
-        if (resolvedUid) {
-          batch.set(doc(db, 'users', resolvedUid), {
-            uid: resolvedUid,
-            email,
-            fullName,
-            phone,
-            role: 'teacher',
-            centerId: center.id,
-            isActive: true,
-            mustChangePassword: !manualUid && !alreadyExisted,
-            linkedRecordId: teacherId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else if (inviteCodeCreated) {
-          batch.set(doc(db, 'auth_invites', inviteCodeCreated), {
-            inviteCode: inviteCodeCreated,
-            centerId: center.id,
-            centerName: center.name,
-            role: 'teacher',
-            fullName,
-            targetEmail: email,
-            linkedRecordId: teacherId,
-            used: false,
-            createdBy: currentUser.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await batch.commit();
-        setFeedback({
-          type: 'success',
-          text: resolvedUid
-            ? `Омӯзгор ${fullName} илова ва ба марказ пайваст карда шуд.`
-            : inviteCodeCreated
-              ? `Омӯзгор ${fullName} сабт шуд. Азбаски ин почта аллакай дар Firebase Auth ҳаст, рамзи пайвастшавӣ сохта шуд: ${inviteCodeCreated}`
-              : `Омӯзгор ${fullName} илова карда шуд.`,
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'create_user',
+          entityType: 'teacher',
+          entityId: res.recordId,
+          entityName: fullName,
+          details: res.email,
+        });
+        setTeacherModalOpen(false);
+        setTempPwdModal({
+          fullName,
+          email: res.email,
+          tempPassword: res.tempPassword,
         });
       }
-      setTeacherModalOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'teachers');
+      const parsed = extractCloudFunctionError(err);
+      setTeacherModalError(parsed.message || t.errors.unexpected);
     } finally {
       setSavingTeacher(false);
     }
@@ -588,15 +709,17 @@ export function AdminPanel({
   // Group CRUD
   const openAddGroup = () => {
     setEditingGroup(null);
+    setGroupModalError(null);
     setGrName('');
     setGrCourse(coursesList[0] ?? 'English');
     setGrTeacherId(teachers[0]?.id ?? '');
-    setGrSchedule('Душ / Чор / Ҷум · 14:00');
+    setGrSchedule('');
     setGroupModalOpen(true);
   };
 
   const openEditGroup = (gr: Group) => {
     setEditingGroup(gr);
+    setGroupModalError(null);
     setGrName(gr.name);
     setGrCourse(gr.course);
     setGrTeacherId(gr.teacherId);
@@ -606,44 +729,79 @@ export function AdminPanel({
 
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
+    setGroupModalError(null);
 
     const name = grName.trim().slice(0, BLUEPRINT_LIMITS.NAME_MAX);
     const schedule = grSchedule.trim().slice(0, BLUEPRINT_LIMITS.SCHEDULE_MAX);
-    const teacher = teachers.find((t) => t.id === grTeacherId);
+    const teacher = teachers.find((tr) => tr.id === grTeacherId);
 
-    if (name.length < 2 || !teacher) {
-      setFeedback({
-        type: 'error',
-        text: 'Лутфан номи гурӯҳ ва омӯзгорро интихоб намоед.',
-      });
+    if (name.length < 2) {
+      setGroupModalError(t.auth.invalidFullName);
+      return;
+    }
+    if (!teacher) {
+      setGroupModalError(t.admin.needTeacherFirst);
       return;
     }
 
     setSavingGroup(true);
     try {
       if (editingGroup) {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'groups', editingGroup.id), {
-          name,
-          course: grCourse,
-          teacherId: teacher.id,
-          teacherUid: teacher.uid,
-          teacherName: teacher.fullName,
-          schedule,
-          updatedAt: serverTimestamp(),
-        });
-        // Keep students in this group synchronized
-        for (const st of students.filter((s) => s.groupId === editingGroup.id)) {
-          batch.update(doc(db, 'students', st.id), {
-            groupName: name,
-            course: grCourse,
-            teacherUid: teacher.uid,
-            updatedAt: serverTimestamp(),
+        const updates: Array<{
+          ref: ReturnType<typeof doc>;
+          data: Record<string, unknown>;
+        }> = [
+          {
+            ref: doc(db, 'groups', editingGroup.id),
+            data: {
+              name,
+              course: grCourse,
+              teacherId: teacher.id,
+              teacherUid: teacher.uid,
+              teacherName: teacher.fullName,
+              schedule,
+              updatedAt: serverTimestamp(),
+            },
+          },
+        ];
+        for (const st of allStudents.filter((s) => s.groupId === editingGroup.id)) {
+          updates.push({
+            ref: doc(db, 'students', st.id),
+            data: {
+              groupName: name,
+              course: grCourse,
+              teacherUid: teacher.uid,
+              updatedAt: serverTimestamp(),
+            },
           });
         }
-        await batch.commit();
-        setFeedback({ type: 'success', text: `Гурӯҳи «${name}» навсозӣ шуд.` });
+        if (teacher.uid !== editingGroup.teacherUid) {
+          for (const att of allAttendance.filter((a) => a.groupId === editingGroup.id)) {
+            updates.push({
+              ref: doc(db, 'attendance', att.id),
+              data: {
+                teacherId: teacher.uid,
+                updatedAt: serverTimestamp(),
+              },
+            });
+          }
+          for (const gr of allGrades.filter((g) => g.groupId === editingGroup.id)) {
+            updates.push({
+              ref: doc(db, 'grades', gr.id),
+              data: {
+                teacherId: teacher.uid,
+                updatedAt: serverTimestamp(),
+              },
+            });
+          }
+        }
+        for (let i = 0; i < updates.length; i += 400) {
+          const chunk = updates.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((op) => batch.update(op.ref, op.data));
+          await batch.commit();
+        }
+        setFeedback({ type: 'success', text: `«${name}» — ${t.common.save}` });
       } else {
         const groupId = `group_${Date.now()}`;
         await setDoc(doc(db, 'groups', groupId), {
@@ -656,56 +814,369 @@ export function AdminPanel({
           teacherName: teacher.fullName,
           schedule,
           isActive: true,
+          archived: false,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        setFeedback({ type: 'success', text: `Гурӯҳи «${name}» эҷод шуд.` });
+        setFeedback({ type: 'success', text: `«${name}» — ${t.common.create}` });
       }
       setGroupModalOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'groups');
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.WRITE, 'groups'))
+      );
+      setGroupModalError(t.errors.noPermission);
     } finally {
       setSavingGroup(false);
     }
   };
 
-  // Delete handler
-  const handleConfirmDelete = async () => {
-    if (!deleteConfirm) return;
+  // Soft Delete handler (moves to Archive + cascades student records)
+  const handleConfirmArchive = async () => {
+    if (!archiveConfirm) return;
     setFeedback(null);
-    const { kind, id, label } = deleteConfirm;
+    setArchivingBusy(true);
+    const { kind, id, label } = archiveConfirm;
+
     try {
       if (kind === 'student') {
-        const st = students.find((s) => s.id === id);
-        await deleteDoc(doc(db, 'students', id));
-        if (st?.uid) {
-          await deleteDoc(doc(db, 'users', st.uid)).catch(() => {});
+        const st = allStudents.find((s) => s.id === id);
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'students', id), {
+          archived: true,
+          isActive: false,
+          deletedAt: serverTimestamp(),
+          deletedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+        if (st?.uid && !st.uid.startsWith('demo_') && !st.uid.startsWith('pending_')) {
+          const userSnap = await getDoc(doc(db, 'users', st.uid)).catch(() => null);
+          if (userSnap?.exists()) {
+            batch.update(doc(db, 'users', st.uid), {
+              isActive: false,
+              updatedAt: serverTimestamp(),
+            });
+          }
         }
+        for (const a of allAttendance.filter((r) => r.studentId === id && r.archived !== true)) {
+          batch.update(doc(db, 'attendance', a.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        for (const g of allGrades.filter((r) => r.studentId === id && r.archived !== true)) {
+          batch.update(doc(db, 'grades', g.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        for (const sub of allSubmissions.filter((s) => s.studentId === id && s.archived !== true)) {
+          batch.update(doc(db, 'test_submissions', sub.id), {
+            archived: true,
+            deletedAt: serverTimestamp(),
+            deletedBy: currentUser.uid,
+          });
+        }
+        await batch.commit();
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'archive',
+          entityType: 'student',
+          entityId: id,
+          entityName: label,
+        });
+        setFeedback({ type: 'success', text: t.admin.studentArchivedMsg });
       } else if (kind === 'teacher') {
-        const tr = teachers.find((t) => t.id === id);
-        await deleteDoc(doc(db, 'teachers', id));
-        if (tr?.uid) {
-          await deleteDoc(doc(db, 'users', tr.uid)).catch(() => {});
+        const tr = allTeachers.find((item) => item.id === id);
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'teachers', id), {
+          archived: true,
+          isActive: false,
+          deletedAt: serverTimestamp(),
+          deletedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+        if (tr?.uid && !tr.uid.startsWith('demo_') && !tr.uid.startsWith('pending_')) {
+          const userSnap = await getDoc(doc(db, 'users', tr.uid)).catch(() => null);
+          if (userSnap?.exists()) {
+            batch.update(doc(db, 'users', tr.uid), {
+              isActive: false,
+              updatedAt: serverTimestamp(),
+            });
+          }
         }
+        await batch.commit();
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'archive',
+          entityType: 'teacher',
+          entityId: id,
+          entityName: label,
+        });
+        setFeedback({ type: 'success', text: t.admin.teacherArchivedMsg });
       } else {
-        await deleteDoc(doc(db, 'groups', id));
+        await updateDoc(doc(db, 'groups', id), {
+          archived: true,
+          isActive: false,
+          deletedAt: serverTimestamp(),
+          deletedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+        await logAuditEvent({
+          actor: currentUser,
+          centerId: center.id,
+          action: 'archive',
+          entityType: 'group',
+          entityId: id,
+          entityName: label,
+        });
+        setFeedback({ type: 'success', text: t.admin.groupArchivedMsg });
       }
-      setFeedback({ type: 'success', text: `«${label}» бо муваффақият ҳазф шуд.` });
+      setArchiveConfirm(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `${kind}s/${id}`);
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `${kind}s/${id}`))
+      );
+      throw new Error(t.errors.noPermission);
     } finally {
-      setDeleteConfirm(null);
+      setArchivingBusy(false);
     }
   };
 
+  // Restore Handlers from Archive
+  const handleRestoreStudent = async (st: Student) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'students', st.id), {
+        archived: false,
+        isActive: true,
+        deletedAt: null,
+        deletedBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      if (st.uid && !st.uid.startsWith('demo_') && !st.uid.startsWith('pending_')) {
+        const userSnap = await getDoc(doc(db, 'users', st.uid)).catch(() => null);
+        if (userSnap?.exists()) {
+          batch.update(doc(db, 'users', st.uid), {
+            isActive: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      for (const a of allAttendance.filter((r) => r.studentId === st.id && r.archived === true)) {
+        batch.update(doc(db, 'attendance', a.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      for (const g of allGrades.filter((r) => r.studentId === st.id && r.archived === true)) {
+        batch.update(doc(db, 'grades', g.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      for (const sub of allSubmissions.filter((s) => s.studentId === st.id && s.archived === true)) {
+        batch.update(doc(db, 'test_submissions', sub.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+        });
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'student',
+        entityId: st.id,
+        entityName: st.fullName,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `students/${st.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const handleRestoreTeacher = async (tr: Teacher) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'teachers', tr.id), {
+        archived: false,
+        isActive: true,
+        deletedAt: null,
+        deletedBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      if (tr.uid && !tr.uid.startsWith('demo_') && !tr.uid.startsWith('pending_')) {
+        const userSnap = await getDoc(doc(db, 'users', tr.uid)).catch(() => null);
+        if (userSnap?.exists()) {
+          batch.update(doc(db, 'users', tr.uid), {
+            isActive: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'teacher',
+        entityId: tr.id,
+        entityName: tr.fullName,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `teachers/${tr.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const handleRestoreGroup = async (gr: Group) => {
+    setFeedback(null);
+    try {
+      await updateDoc(doc(db, 'groups', gr.id), {
+        archived: false,
+        isActive: true,
+        deletedAt: null,
+        deletedBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'group',
+        entityId: gr.id,
+        entityName: gr.name,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `groups/${gr.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const handleRestoreTest = async (tst: WeeklyTest) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'tests', tst.id), {
+        archived: false,
+        deletedAt: null,
+        deletedBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      const keySnap = await getDoc(doc(db, 'test_answer_keys', tst.id)).catch(() => null);
+      if (keySnap?.exists()) {
+        batch.update(doc(db, 'test_answer_keys', tst.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'test',
+        entityId: tst.id,
+        entityName: tst.title,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `tests/${tst.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const handleRestoreJournalEntry = async (entry: { id: string; studentName: string; date: string }) => {
+    setFeedback(null);
+    try {
+      const batch = writeBatch(db);
+      const hasAtt = allAttendance.some((a) => a.id === entry.id);
+      const hasGr = allGrades.some((g) => g.id === entry.id);
+      if (hasAtt) {
+        batch.update(doc(db, 'attendance', entry.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (hasGr) {
+        batch.update(doc(db, 'grades', entry.id), {
+          archived: false,
+          deletedAt: null,
+          deletedBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await logAuditEvent({
+        actor: currentUser,
+        centerId: center.id,
+        action: 'restore',
+        entityType: 'journal',
+        entityId: entry.id,
+        entityName: `${entry.studentName} (${entry.date})`,
+      });
+      setFeedback({ type: 'success', text: t.admin.restoredMsg });
+    } catch (err) {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify(buildFirestoreErrorInfo(err, OperationType.UPDATE, `attendance/${entry.id}`))
+      );
+      setFeedback({ type: 'error', text: t.errors.noPermission });
+    }
+  };
+
+  const totalArchivedCount =
+    archivedStudents.length +
+    archivedTeachers.length +
+    archivedGroups.length +
+    archivedTests.length +
+    archivedJournalEntries.length;
+
   const navItems: { id: AdminTab; label: string; shortLabel: string; icon: React.ReactNode }[] = [
-    { id: 'dashboard', label: 'Шарҳи умумӣ', shortLabel: 'Асосӣ', icon: <LayoutDashboard className="w-4 h-4" /> },
-    { id: 'students', label: 'Донишҷӯён', shortLabel: 'Донишҷӯён', icon: <Users className="w-4 h-4" /> },
-    { id: 'teachers', label: 'Омӯзгорон', shortLabel: 'Омӯзгорон', icon: <UserCheck className="w-4 h-4" /> },
-    { id: 'groups', label: 'Гурӯҳҳо', shortLabel: 'Гурӯҳҳо', icon: <Layers className="w-4 h-4" /> },
-    { id: 'journal', label: 'Журнал ва давомот', shortLabel: 'Журнал', icon: <BookOpenCheck className="w-4 h-4" /> },
-    { id: 'reports', label: 'Ҳисоботҳо ва содирот', shortLabel: 'Ҳисоботҳо', icon: <BarChart3 className="w-4 h-4" /> },
-    { id: 'results', label: 'Натиҷаҳои тестҳо', shortLabel: 'Натиҷаҳо', icon: <ClipboardCheck className="w-4 h-4" /> },
+    { id: 'dashboard', label: t.admin.tabDashboard, shortLabel: t.admin.shortDashboard, icon: <LayoutDashboard className="w-4 h-4" /> },
+    { id: 'students', label: t.admin.tabStudents, shortLabel: t.admin.shortStudents, icon: <Users className="w-4 h-4" /> },
+    { id: 'teachers', label: t.admin.tabTeachers, shortLabel: t.admin.shortTeachers, icon: <UserCheck className="w-4 h-4" /> },
+    { id: 'groups', label: t.admin.tabGroups, shortLabel: t.admin.shortGroups, icon: <Layers className="w-4 h-4" /> },
+    { id: 'journal', label: t.admin.tabJournal, shortLabel: t.admin.shortJournal, icon: <BookOpenCheck className="w-4 h-4" /> },
+    { id: 'reports', label: t.admin.tabReports, shortLabel: t.admin.shortReports, icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'results', label: t.admin.tabResults, shortLabel: t.admin.shortResults, icon: <ClipboardCheck className="w-4 h-4" /> },
+    { id: 'archive', label: t.admin.tabArchive, shortLabel: t.admin.shortArchive, icon: <Archive className="w-4 h-4" /> },
+    { id: 'settings', label: t.admin.tabSettings, shortLabel: t.admin.shortSettings, icon: <Settings className="w-4 h-4" /> },
   ];
 
   return (
@@ -719,21 +1190,28 @@ export function AdminPanel({
             className="mb-2 min-h-[40px] inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Бозгашт ба рӯйхати марказҳо</span>
+            <span>{t.admin.backToCenters}</span>
           </button>
         )}
 
         <div className="p-4 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-2.5 mb-2">
-          <div className="pb-2 border-b border-slate-100 dark:border-slate-800">
-            <HamkorLogo variant="auto" className="h-5" alt="HAMKOR" />
+          <div className="pb-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+            <HamkorLogo variant="auto" className="h-5" alt={t.brand.name} />
+            {center.logoUrl && (
+              <img
+                src={center.logoUrl}
+                alt={center.name}
+                className="w-7 h-7 rounded-md object-contain bg-white border border-slate-200"
+              />
+            )}
           </div>
           <div className="space-y-0.5">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Маркази таълимӣ</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">{t.admin.centerLabel}</div>
             <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
               {center.name}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {coursesList.length} курс · {center.isActive ? 'Фаъол' : 'Ғайрифаъол'}
+              {coursesList.length} {t.admin.fromCourses} · {center.isActive ? t.common.active : t.common.inactive}
             </div>
           </div>
         </div>
@@ -749,15 +1227,27 @@ export function AdminPanel({
                   setActiveTab(item.id);
                   setSearchQuery('');
                   setCourseFilter('all');
+                  setSelectedTestFilter('all');
                 }}
-                className={`w-full min-h-[44px] flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+                className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-[#0943FF] text-white'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-[#EEF4FF] hover:text-[#0132AB] dark:hover:bg-slate-800/80 dark:hover:text-white'
                 }`}
               >
-                {item.icon}
-                <span>{item.label}</span>
+                <span className="inline-flex items-center gap-3 min-w-0">
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'archive' && totalArchivedCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono-tabular ${
+                      active ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {totalArchivedCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -774,25 +1264,88 @@ export function AdminPanel({
               className="min-h-[40px] inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-xs font-medium text-slate-700 dark:text-slate-200"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Марказҳо</span>
+              <span>{t.superAdmin.tabCenters}</span>
             </button>
           </div>
         )}
 
         {feedback && (
           <div
-            className={`p-4 rounded-xl border text-sm flex items-start gap-3 ${
+            className={`p-4 rounded-xl border text-sm flex items-start justify-between gap-3 ${
               feedback.type === 'success'
                 ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
                 : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
             }`}
           >
-            {feedback.type === 'success' ? (
-              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-            ) : (
-              <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
-            )}
-            <span className="leading-relaxed">{feedback.text}</span>
+            <div className="flex items-start gap-3">
+              {feedback.type === 'success' ? (
+                <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertCircle className="w-5 h-5 shrink-0 text-red-600 dark:text-red-400" />
+              )}
+              <span className="leading-relaxed">{feedback.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label={t.common.dismiss}
+              className="shrink-0 p-1 rounded-lg opacity-70 hover:opacity-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {platformNotices.some((n) => !n.readByAdmin) && (
+          <div className="space-y-2">
+            {platformNotices
+              .filter((n) => !n.readByAdmin)
+              .slice(0, 3)
+              .map((notice) => (
+                <div
+                  key={notice.id}
+                  className={`p-4 rounded-xl border text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    notice.severity === 'critical'
+                      ? 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
+                      : notice.severity === 'warning'
+                        ? 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+                        : 'border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Bell className="w-4 h-4 shrink-0 mt-0.5 text-[#0943FF] dark:text-[#60A5FA]" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-[11px] font-bold uppercase tracking-wide opacity-75">
+                        {t.admin.platformNoticesTitle} · {notice.title}
+                      </div>
+                      <p className="leading-relaxed">{notice.message}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void updateDoc(doc(db, 'center_notifications', notice.id), {
+                        readByAdmin: true,
+                        updatedAt: serverTimestamp(),
+                      }).catch((err) => {
+                        console.error(
+                          'Firestore Error:',
+                          JSON.stringify(
+                            buildFirestoreErrorInfo(
+                              err,
+                              OperationType.UPDATE,
+                              `center_notifications/${notice.id}`
+                            )
+                          )
+                        );
+                      });
+                    }}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg border border-current/25 bg-white/80 dark:bg-slate-900/60 text-xs font-semibold shrink-0 hover:opacity-90"
+                  >
+                    {t.admin.markAsRead}
+                  </button>
+                </div>
+              ))}
           </div>
         )}
 
@@ -802,10 +1355,10 @@ export function AdminPanel({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Шарҳи умумии {center.name}
+                  {t.admin.dashboardTitle} {center.name}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  Нишондиҳандаҳои асосӣ ва тақсимоти донишҷӯён
+                  {t.admin.dashboardSubtitle}
                 </p>
               </div>
               {center.id === 'cambridge_academy' && (
@@ -816,71 +1369,69 @@ export function AdminPanel({
                   className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap"
                 >
                   <Database className="w-4 h-4 text-[#0943FF] dark:text-[#60A5FA]" />
-                  <span>{seeding ? 'Боркунӣ...' : 'Боркунии маълумоти намунавӣ'}</span>
+                  <span>{seeding ? t.superAdmin.seeding : t.superAdmin.seedDemoBtn}</span>
                 </button>
               )}
             </div>
 
-            {/* 4 KPI Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1.5">
                 <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Донишҷӯён
+                  {t.admin.tabStudents}
                 </div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                   {loading ? '—' : students.length}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Фаъол дар марказ
+                  {t.admin.activeInCenter}
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1.5">
                 <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Омӯзгорон
+                  {t.admin.tabTeachers}
                 </div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                   {loading ? '—' : teachers.length}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Ҳайати таълимӣ
+                  {t.admin.teachingStaff}
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1.5">
                 <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Гурӯҳҳо
+                  {t.admin.tabGroups}
                 </div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-slate-900 dark:text-white">
                   {loading ? '—' : groups.length}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Аз {coursesList.length} курс
+                  {coursesList.length} {t.admin.fromCourses}
                 </div>
               </div>
 
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-1.5">
                 <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Баҳои миёнаи тестҳо
+                  {t.admin.avgTestScore}
                 </div>
                 <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-[#0943FF] dark:text-[#60A5FA]">
                   {loading ? '—' : `${averageTestScore}%`}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  {submissions.length} супориш
+                  {submissions.length} {t.admin.submissionsCount}
                 </div>
               </div>
             </div>
 
-            {/* Chart + Recent Results */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Донишҷӯён аз рӯи курсҳо
+                    {t.admin.studentsByCourse}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Тақсимоти ҷорӣ дар самтҳои таълим
+                    {t.admin.currentDistribution}
                   </p>
                 </div>
                 <CourseChart data={studentsPerCourse} />
@@ -890,10 +1441,10 @@ export function AdminPanel({
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                      Натиҷаҳои охирини тестҳо
+                      {t.admin.recentTestResults}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Супоришҳои охирини донишҷӯёни марказ
+                      {t.admin.recentSubmissions}
                     </p>
                   </div>
                   <button
@@ -901,22 +1452,22 @@ export function AdminPanel({
                     onClick={() => setActiveTab('results')}
                     className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
                   >
-                    Ҳамаи натиҷаҳо
+                    {t.admin.viewAllResults}
                   </button>
                 </div>
 
                 {submissions.length === 0 ? (
                   <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                    Ҳанӯз ягон тест супорида нашудааст.
+                    {t.admin.noSubmissionsYet}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-sm">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                          <th className="py-2.5 pr-4 font-medium">Донишҷӯ</th>
-                          <th className="py-2.5 pr-4 font-medium">Курс</th>
-                          <th className="py-2.5 text-right font-medium">Натиҷа</th>
+                          <th className="py-2.5 pr-4 font-medium">{t.roles.student}</th>
+                          <th className="py-2.5 pr-4 font-medium">{t.admin.courseLabel}</th>
+                          <th className="py-2.5 text-right font-medium">{t.reports.scoreCol}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -948,10 +1499,10 @@ export function AdminPanel({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Донишҷӯён
+                  {t.admin.tabStudents}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  Ҳамагӣ {students.length} нафар
+                  {students.length} {t.admin.totalCount}
                 </p>
               </div>
               <button
@@ -961,17 +1512,16 @@ export function AdminPanel({
                 className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] disabled:opacity-50 text-white text-sm font-semibold transition-colors whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
-                <span>Донишҷӯи нав</span>
+                <span>{t.admin.newStudent}</span>
               </button>
             </div>
 
             {groups.length === 0 && (
               <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200">
-                Барои илова кардани донишҷӯ, аввал дар бахши «Гурӯҳҳо» ҳадди ақал як гурӯҳ эҷод намоед.
+                {t.admin.needGroupFirst}
               </div>
             )}
 
-            {/* Filter & Search Bar */}
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -979,7 +1529,7 @@ export function AdminPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Ҷустуҷӯ аз рӯи ном, почта, телефон ё гурӯҳ..."
+                  placeholder={t.admin.searchStudentsPlaceholder}
                   className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                 />
               </div>
@@ -988,7 +1538,7 @@ export function AdminPanel({
                 onChange={(e) => setCourseFilter(e.target.value)}
                 className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
               >
-                <option value="all">Ҳамаи курсҳо</option>
+                <option value="all">{t.common.allCourses}</option>
                 {coursesList.map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
@@ -998,62 +1548,80 @@ export function AdminPanel({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
               {filteredStudents.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Донишҷӯён мувофиқи ҷустуҷӯ ёфт нашуданд.
+                  {t.admin.noStudentsFound}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                        <th className="py-3 px-4 font-medium">Ному насаб</th>
-                        <th className="py-3 px-4 font-medium">Тамос</th>
-                        <th className="py-3 px-4 font-medium">Гурӯҳ / Курс</th>
-                        <th className="py-3 px-4 text-right font-medium">Амалҳо</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.fullName}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.contact}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.groupCourse}</th>
+                        <th className="py-3 px-4 text-right font-medium">{t.common.actions}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {filteredStudents.map((st) => (
-                        <tr key={st.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30">
-                          <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
-                            {st.fullName}
-                          </td>
-                          <td className="py-3.5 px-4 text-slate-600 dark:text-slate-400 text-xs">
-                            <div>{st.email}</div>
-                            <div className="font-mono-tabular mt-0.5">{st.phone}</div>
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
-                            <span className="font-medium">{st.groupName}</span>
-                            <span className="mx-1.5 text-slate-400">·</span>
-                            <span className="text-[#0943FF] dark:text-[#60A5FA] font-medium">{st.course}</span>
-                          </td>
-                          <td className="py-3.5 px-4 text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => openEditStudent(st)}
-                                aria-label={`Таҳрири ${st.fullName}`}
-                                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#0943FF] hover:bg-[#EEF4FF] dark:hover:bg-slate-800 transition-colors"
-                              >
-                                <Pencil className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDeleteConfirm({
-                                    kind: 'student',
-                                    id: st.id,
-                                    label: st.fullName,
-                                  })
-                                }
-                                aria-label={`Ҳазфи ${st.fullName}`}
-                                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredStudents.map((st) => {
+                        const canReset =
+                          Boolean(st.uid) &&
+                          !st.uid.startsWith('demo_') &&
+                          !st.uid.startsWith('pending_');
+                        return (
+                          <tr key={st.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30">
+                            <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
+                              {st.fullName}
+                            </td>
+                            <td className="py-3.5 px-4 text-slate-600 dark:text-slate-400 text-xs">
+                              <div>{st.email}</div>
+                              {st.phone && <div className="font-mono-tabular mt-0.5">{st.phone}</div>}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
+                              <span className="font-medium">{st.groupName}</span>
+                              <span className="mx-1.5 text-slate-400">·</span>
+                              <span className="text-[#0943FF] dark:text-[#60A5FA] font-medium">{st.course}</span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                {canReset && (
+                                  <button
+                                    type="button"
+                                    disabled={resettingUid === st.uid}
+                                    onClick={() => handleResetUserTempPassword(st.uid, st.fullName, st.email)}
+                                    title={t.admin.newTempPasswordBtn}
+                                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-[#0943FF] dark:text-[#60A5FA]"
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5" />
+                                    <span className="hidden sm:inline">{t.admin.newTempPasswordBtn}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openEditStudent(st)}
+                                  aria-label={t.common.edit}
+                                  className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#0943FF] hover:bg-[#EEF4FF] dark:hover:bg-slate-800"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setArchiveConfirm({
+                                      kind: 'student',
+                                      id: st.id,
+                                      label: st.fullName,
+                                    })
+                                  }
+                                  aria-label={t.common.delete}
+                                  className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1068,10 +1636,10 @@ export function AdminPanel({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Омӯзгорон
+                  {t.admin.tabTeachers}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  Ҳамагӣ {teachers.length} нафар
+                  {teachers.length} {t.admin.totalCount}
                 </p>
               </div>
               <button
@@ -1080,7 +1648,7 @@ export function AdminPanel({
                 className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold transition-colors whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
-                <span>Омӯзгори нав</span>
+                <span>{t.admin.newTeacher}</span>
               </button>
             </div>
 
@@ -1091,7 +1659,7 @@ export function AdminPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Ҷустуҷӯ аз рӯи ном, почта ё телефон..."
+                  placeholder={t.admin.searchTeachersPlaceholder}
                   className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                 />
               </div>
@@ -1100,60 +1668,78 @@ export function AdminPanel({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
               {filteredTeachers.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Омӯзгорон ёфт нашуданд.
+                  {t.admin.noTeachersFound}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                        <th className="py-3 px-4 font-medium">Ному насаб</th>
-                        <th className="py-3 px-4 font-medium">Тамос</th>
-                        <th className="py-3 px-4 font-medium">Фанҳо / Курсҳо</th>
-                        <th className="py-3 px-4 text-right font-medium">Амалҳо</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.fullName}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.contact}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.subjectsCourses}</th>
+                        <th className="py-3 px-4 text-right font-medium">{t.common.actions}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {filteredTeachers.map((tr) => (
-                        <tr key={tr.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30">
-                          <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
-                            {tr.fullName}
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400">
-                            <div>{tr.email}</div>
-                            <div className="font-mono-tabular mt-0.5">{tr.phone}</div>
-                          </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
-                            {tr.courses.join(' · ')}
-                          </td>
-                          <td className="py-3.5 px-4 text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => openEditTeacher(tr)}
-                                aria-label={`Таҳрири ${tr.fullName}`}
-                                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#0943FF] hover:bg-[#EEF4FF] dark:hover:bg-slate-800 transition-colors"
-                              >
-                                <Pencil className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDeleteConfirm({
-                                    kind: 'teacher',
-                                    id: tr.id,
-                                    label: tr.fullName,
-                                  })
-                                }
-                                aria-label={`Ҳазфи ${tr.fullName}`}
-                                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredTeachers.map((tr) => {
+                        const canReset =
+                          Boolean(tr.uid) &&
+                          !tr.uid.startsWith('demo_') &&
+                          !tr.uid.startsWith('pending_');
+                        return (
+                          <tr key={tr.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30">
+                            <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
+                              {tr.fullName}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400">
+                              <div>{tr.email}</div>
+                              {tr.phone && <div className="font-mono-tabular mt-0.5">{tr.phone}</div>}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
+                              {tr.courses.join(' · ')}
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                {canReset && (
+                                  <button
+                                    type="button"
+                                    disabled={resettingUid === tr.uid}
+                                    onClick={() => handleResetUserTempPassword(tr.uid, tr.fullName, tr.email)}
+                                    title={t.admin.newTempPasswordBtn}
+                                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-[#0943FF] dark:text-[#60A5FA]"
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5" />
+                                    <span className="hidden sm:inline">{t.admin.newTempPasswordBtn}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openEditTeacher(tr)}
+                                  aria-label={t.common.edit}
+                                  className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#0943FF] hover:bg-[#EEF4FF] dark:hover:bg-slate-800"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setArchiveConfirm({
+                                      kind: 'teacher',
+                                      id: tr.id,
+                                      label: tr.fullName,
+                                    })
+                                  }
+                                  aria-label={t.common.delete}
+                                  className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1168,10 +1754,10 @@ export function AdminPanel({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                  Гурӯҳҳо
+                  {t.admin.tabGroups}
                 </h1>
                 <p className="text-sm text-slate-500 dark:text-slate-400 font-mono-tabular">
-                  Ҳамагӣ {groups.length} гурӯҳ
+                  {groups.length} {t.admin.totalGroupsCount}
                 </p>
               </div>
               <button
@@ -1181,13 +1767,13 @@ export function AdminPanel({
                 className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] disabled:opacity-50 text-white text-sm font-semibold transition-colors whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
-                <span>Гурӯҳи нав</span>
+                <span>{t.admin.newGroup}</span>
               </button>
             </div>
 
             {teachers.length === 0 && (
               <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200">
-                Барои эҷоди гурӯҳ аввал ҳадди ақал як омӯзгорро илова намоед.
+                {t.admin.needTeacherFirst}
               </div>
             )}
 
@@ -1198,7 +1784,7 @@ export function AdminPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Ҷустуҷӯи гурӯҳ ё омӯзгор..."
+                  placeholder={t.admin.searchGroupsPlaceholder}
                   className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                 />
               </div>
@@ -1207,70 +1793,88 @@ export function AdminPanel({
                 onChange={(e) => setCourseFilter(e.target.value)}
                 className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
               >
-                <option value="all">Ҳамаи курсҳо</option>
+                <option value="all">{t.common.allCourses}</option>
                 {coursesList.map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
               </select>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {filteredGroups.map((gr) => {
-                const count = students.filter((s) => s.groupId === gr.id).length;
-                return (
-                  <div
-                    key={gr.id}
-                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 flex flex-col justify-between gap-4"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-3">
-                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                          {gr.name}
-                        </h3>
-                        <span className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA] shrink-0">
-                          {gr.course}
-                        </span>
+            {filteredGroups.length === 0 ? (
+              <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500">
+                {t.admin.noGroupsFound}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredGroups.map((gr) => {
+                  const count = students.filter((s) => s.groupId === gr.id).length;
+                  return (
+                    <div
+                      key={gr.id}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-3">
+                          <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                            {gr.name}
+                          </h3>
+                          <span className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA] shrink-0">
+                            {gr.course}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
+                          <div>
+                            {t.admin.teacherLabel}:{' '}
+                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                              {gr.teacherName}
+                            </span>
+                          </div>
+                          <div>{t.admin.schedule}: {gr.schedule}</div>
+                          <div className="font-mono-tabular">
+                            {t.admin.studentCount}: {count}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
-                        <div>Омӯзгор: <span className="font-medium text-slate-800 dark:text-slate-200">{gr.teacherName}</span></div>
-                        <div>Ҷадвал: {gr.schedule}</div>
-                        <div className="font-mono-tabular">Шумораи донишҷӯён: {count}</div>
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => openEditGroup(gr)}
+                          className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>{t.common.edit}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setArchiveConfirm({
+                              kind: 'group',
+                              id: gr.id,
+                              label: gr.name,
+                            })
+                          }
+                          className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{t.common.delete}</span>
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => openEditGroup(gr)}
-                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Таҳрир</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDeleteConfirm({
-                            kind: 'group',
-                            id: gr.id,
-                            label: gr.name,
-                          })
-                        }
-                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Ҳазф</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
-        {/* TAB 5: ELECTRONIC JOURNAL & MONTHLY REPORT */}
+        {/* TAB 5: ELECTRONIC JOURNAL */}
         {activeTab === 'journal' && (
-          <AdminJournalView center={center} groups={groups} students={students} />
+          <AdminJournalView
+            currentUser={currentUser}
+            center={center}
+            groups={groups}
+            students={students}
+          />
         )}
 
         {/* TAB 6: REPORTS & EXPORT */}
@@ -1281,6 +1885,7 @@ export function AdminPanel({
             center={center}
             groups={groups}
             students={students}
+            tests={allTests}
             submissions={submissions}
           />
         )}
@@ -1290,11 +1895,82 @@ export function AdminPanel({
           <div className="space-y-5">
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
-                Натиҷаҳои тестҳои марказ
+                {t.admin.tabResults}
               </h1>
               <p className="text-sm text-slate-500 dark:text-slate-400 font-mono-tabular">
-                Ҳамагӣ {submissions.length} супориш · Миёна: {averageTestScore}%
+                {submissions.length} {t.admin.submissionsCount} · {averageTestScore}%
               </p>
+            </div>
+
+            {/* Center Tests Overview */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  {t.admin.centerTestsTitle} ({activeTests.length})
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t.admin.centerTestsSubtitle}
+                </p>
+              </div>
+              {activeTests.length === 0 ? (
+                <div className="py-4 text-xs text-slate-500 dark:text-slate-400">
+                  {t.admin.noTestsInCenter}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {activeTests.map((tst) => {
+                    const isPublished =
+                      tst.isPublished && (!tst.status || tst.status === 'published');
+                    const statusLabel = isPublished
+                      ? t.teacher.statusPublished
+                      : tst.status === 'unpublished'
+                      ? t.teacher.statusHidden
+                      : t.teacher.statusDraft;
+                    const statusClass = isPublished
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900'
+                      : tst.status === 'unpublished'
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-900'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+                    const grpLabel =
+                      tst.groupId === 'all'
+                        ? t.teacher.allCourseGroups
+                        : groups.find((g) => g.id === tst.groupId)?.name ?? tst.groupId;
+                    const selected = selectedTestFilter === tst.id;
+
+                    return (
+                      <button
+                        key={tst.id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedTestFilter((prev) => (prev === tst.id ? 'all' : tst.id))
+                        }
+                        className={`text-left p-3.5 rounded-xl border transition-colors space-y-1.5 ${
+                          selected
+                            ? 'border-[#0943FF] bg-[#EEF4FF]/60 dark:bg-[#0943FF]/15'
+                            : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#0943FF] dark:text-[#60A5FA] truncate">
+                            {tst.course} · {grpLabel}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold shrink-0 ${statusClass}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {tst.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {tst.teacherName} · {tst.questions.length} {t.teacher.questionsCount}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
@@ -1304,16 +1980,29 @@ export function AdminPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Ҷустуҷӯи донишҷӯ ё номи тест..."
+                  placeholder={t.admin.searchResultsPlaceholder}
                   className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
                 />
               </div>
+              <select
+                value={selectedTestFilter}
+                onChange={(e) => setSelectedTestFilter(e.target.value)}
+                aria-label={t.admin.filterByTest}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
+              >
+                <option value="all">{t.admin.allTestsFilter}</option>
+                {activeTests.map((tst) => (
+                  <option key={tst.id} value={tst.id}>
+                    {tst.title}
+                  </option>
+                ))}
+              </select>
               <select
                 value={courseFilter}
                 onChange={(e) => setCourseFilter(e.target.value)}
                 className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
               >
-                <option value="all">Ҳамаи курсҳо</option>
+                <option value="all">{t.common.allCourses}</option>
                 {coursesList.map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
@@ -1323,18 +2012,18 @@ export function AdminPanel({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
               {filteredSubmissions.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Натиҷаи тестҳо ёфт нашуд.
+                  {t.admin.noResultsFound}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
-                        <th className="py-3 px-4 font-medium">Донишҷӯ</th>
-                        <th className="py-3 px-4 font-medium">Тест</th>
-                        <th className="py-3 px-4 font-medium">Курс</th>
-                        <th className="py-3 px-4 font-medium">Ҳолат</th>
-                        <th className="py-3 px-4 text-right font-medium">Хол / Фоиз</th>
+                        <th className="py-3 px-4 font-medium">{t.roles.student}</th>
+                        <th className="py-3 px-4 font-medium">{t.reports.testCol}</th>
+                        <th className="py-3 px-4 font-medium">{t.reports.courseCol}</th>
+                        <th className="py-3 px-4 font-medium">{t.reports.statusCol}</th>
+                        <th className="py-3 px-4 text-right font-medium">{t.reports.scoreCol}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1357,7 +2046,7 @@ export function AdminPanel({
                                   : 'text-amber-700 dark:text-amber-400 font-medium'
                               }
                             >
-                              {sub.status === 'graded' ? 'Баҳогузорӣ шуд' : 'Интизори санҷиш'}
+                              {sub.status === 'graded' ? t.admin.statusGraded : t.admin.statusPending}
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-right font-mono-tabular font-semibold text-slate-900 dark:text-white">
@@ -1372,29 +2061,394 @@ export function AdminPanel({
             </div>
           </div>
         )}
+
+        {/* TAB 8: ARCHIVE (30-DAY SOFT DELETE) */}
+        {activeTab === 'archive' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                {t.admin.archiveTitle}
+              </h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {t.admin.archiveSubtitle}
+              </p>
+            </div>
+
+            {totalArchivedCount === 0 ? (
+              <div className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center text-sm text-slate-500">
+                {t.admin.archiveEmpty}
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {archivedStudents.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryStudents} ({archivedStudents.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedStudents.map((st) => (
+                        <div key={st.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{st.fullName}</div>
+                            <div className="text-xs text-slate-500">{st.groupName} · {st.course}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono-tabular text-amber-700 dark:text-amber-400">
+                              {daysRemainingUntilPurge(st.deletedAt)} {t.common.daysLeft}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreStudent(st)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                              <span>{t.common.restore}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {archivedTeachers.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryTeachers} ({archivedTeachers.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedTeachers.map((tr) => (
+                        <div key={tr.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{tr.fullName}</div>
+                            <div className="text-xs text-slate-500">{tr.email}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono-tabular text-amber-700 dark:text-amber-400">
+                              {daysRemainingUntilPurge(tr.deletedAt)} {t.common.daysLeft}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreTeacher(tr)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                              <span>{t.common.restore}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {archivedGroups.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryGroups} ({archivedGroups.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedGroups.map((gr) => (
+                        <div key={gr.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{gr.name}</div>
+                            <div className="text-xs text-slate-500">{gr.course} · {gr.teacherName}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono-tabular text-amber-700 dark:text-amber-400">
+                              {daysRemainingUntilPurge(gr.deletedAt)} {t.common.daysLeft}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreGroup(gr)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                              <span>{t.common.restore}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {archivedTests.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryTests} ({archivedTests.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedTests.map((tst) => (
+                        <div key={tst.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{tst.title}</div>
+                            <div className="text-xs text-slate-500">{tst.course} · {tst.teacherName}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono-tabular text-amber-700 dark:text-amber-400">
+                              {daysRemainingUntilPurge(tst.deletedAt)} {t.common.daysLeft}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreTest(tst)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                              <span>{t.common.restore}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {archivedJournalEntries.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-3">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {t.admin.archiveCategoryJournal} ({archivedJournalEntries.length})
+                    </h2>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {archivedJournalEntries.map((entry) => (
+                        <div key={entry.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{entry.studentName}</div>
+                            <div className="text-xs font-mono-tabular text-slate-500">{entry.date}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="text-xs font-mono-tabular text-amber-700 dark:text-amber-400">
+                              {daysRemainingUntilPurge(entry.deletedAt)} {t.common.daysLeft}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreJournalEntry(entry)}
+                              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                              <span>{t.common.restore}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 9: SETTINGS & AUDIT LOG */}
+        {activeTab === 'settings' && (
+          <div className="space-y-6">
+            <div>
+              <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+                {t.admin.settingsTitle}
+              </h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {t.admin.settingsSubtitle}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4">
+              <div className="flex items-center gap-4">
+                {center.logoUrl && (
+                  <img
+                    src={center.logoUrl}
+                    alt={center.name}
+                    className="w-12 h-12 rounded-xl object-contain bg-white border border-slate-200"
+                  />
+                )}
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    {t.admin.centerInfoTitle}
+                  </h2>
+                  <p className="text-xs text-slate-500 font-mono-tabular">
+                    {center.name} · ID: {center.id}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {coursesList.map((c) => (
+                  <span
+                    key={c}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
+              <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                <History className="w-4 h-4 text-[#0943FF]" />
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  {t.admin.auditLogTitle}
+                </h2>
+              </div>
+
+              {auditLogs.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  {t.admin.auditLogEmpty}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/40">
+                        <th className="py-3 px-4 font-medium">{t.admin.auditActor}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.auditAction}</th>
+                        <th className="py-3 px-4 font-medium">{t.admin.auditTarget}</th>
+                        <th className="py-3 px-4 font-medium text-right">{t.admin.auditWhen}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {auditLogs.map((log) => (
+                        <tr key={log.id}>
+                          <td className="py-3 px-4 font-medium text-slate-900 dark:text-white">
+                            {log.actorName}{' '}
+                            <span className="text-[11px] text-slate-400">({log.actorRole})</span>
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular font-semibold text-[#0943FF] dark:text-[#60A5FA]">
+                            {log.action}
+                          </td>
+                          <td className="py-3 px-4 text-slate-700 dark:text-slate-300">
+                            [{log.entityType}] {log.entityName}
+                            {log.details ? ` · ${log.details}` : ''}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular text-slate-500">
+                            {formatAuditTime(log.createdAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Mobile Bottom Tab Navigation */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center overflow-x-auto h-16 px-1">
-        {navItems.map((item) => {
-          const active = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`flex-1 min-w-[64px] flex flex-col items-center justify-center gap-1 min-h-[44px] px-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
-                active
-                  ? 'text-[#0943FF] dark:text-[#60A5FA] font-semibold'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {item.icon}
-              <span className="truncate max-w-[64px]">{item.shortLabel}</span>
-            </button>
-          );
-        })}
+      {/* Mobile Bottom Tab Navigation (4 primary + More sheet) */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0B1120]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 h-16">
+        {navItems
+          .filter((item) =>
+            ['dashboard', 'students', 'journal', 'reports'].includes(item.id)
+          )
+          .map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setSearchQuery('');
+                  setCourseFilter('all');
+                  setSelectedTestFilter('all');
+                  setMobileMoreOpen(false);
+                }}
+                className={`flex flex-col items-center justify-center gap-1 min-h-[44px] px-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'text-[#0943FF] dark:text-[#60A5FA] font-semibold'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {item.icon}
+                <span className="truncate max-w-[68px]">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        <button
+          type="button"
+          onClick={() => setMobileMoreOpen((prev) => !prev)}
+          className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] px-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
+            mobileMoreOpen ||
+            ['teachers', 'groups', 'results', 'archive', 'settings'].includes(activeTab)
+              ? 'text-[#0943FF] dark:text-[#60A5FA] font-semibold'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          <MoreHorizontal className="w-4 h-4" />
+          <span className="truncate max-w-[68px]">{t.common.more}</span>
+          {totalArchivedCount > 0 && (
+            <span className="absolute top-2 right-4 w-2 h-2 rounded-md bg-amber-500" />
+          )}
+        </button>
       </nav>
+
+      {/* Mobile "More" Sections Sheet */}
+      {mobileMoreOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end"
+          onClick={() => setMobileMoreOpen(false)}
+        >
+          <div
+            className="w-full rounded-t-2xl bg-white dark:bg-[#0F172A] border-t border-slate-200 dark:border-slate-800 p-4 pb-6 space-y-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+              <span className="text-sm font-bold text-slate-900 dark:text-white">
+                {t.admin.moreSections}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(false)}
+                aria-label={t.common.close}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-1">
+              {navItems
+                .filter((item) =>
+                  ['teachers', 'groups', 'results', 'archive', 'settings'].includes(item.id)
+                )
+                .map((item) => {
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        setSearchQuery('');
+                        setCourseFilter('all');
+                        setSelectedTestFilter('all');
+                        setMobileMoreOpen(false);
+                      }}
+                      className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                        active
+                          ? 'bg-[#0943FF] text-white'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-3">
+                        {item.icon}
+                        <span>{item.label}</span>
+                      </span>
+                      {item.id === 'archive' && totalArchivedCount > 0 && (
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-xs font-mono-tabular ${
+                            active
+                              ? 'bg-white/20 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {totalArchivedCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal: Student Add/Edit */}
       {studentModalOpen && (
@@ -1402,20 +2456,36 @@ export function AdminPanel({
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between gap-4">
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                {editingStudent ? 'Таҳрири донишҷӯ' : 'Иловаи донишҷӯи нав'}
+                {editingStudent ? t.admin.editStudentTitle : t.admin.addStudentTitle}
               </h3>
               <button
                 type="button"
+                disabled={savingStudent}
                 onClick={() => setStudentModalOpen(false)}
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600"
+                aria-label={t.common.close}
+                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleSaveStudent} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Ному насаб
+              {studentModalError && (
+                <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <span>{studentModalError}</span>
+                </div>
+              )}
+
+              {archivedStudentGroupWarning && (
+                <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>{t.admin.archivedGroupWarning}</span>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.fullName}
                 </label>
                 <input
                   type="text"
@@ -1423,45 +2493,49 @@ export function AdminPanel({
                   maxLength={BLUEPRINT_LIMITS.NAME_MAX}
                   value={stFullName}
                   onChange={(e) => setStFullName(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Почтаи электронӣ
-                </label>
-                <input
-                  type="email"
-                  required
-                  disabled={!!editingStudent}
-                  maxLength={BLUEPRINT_LIMITS.EMAIL_MAX}
-                  value={stEmail}
-                  onChange={(e) => setStEmail(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 disabled:opacity-60 text-sm text-slate-900 dark:text-slate-100"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Телефон
+
+              {!editingStudent && (
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {t.admin.emailOptionalHint}
+                  </label>
+                  <input
+                    type="email"
+                    maxLength={BLUEPRINT_LIMITS.EMAIL_MAX}
+                    value={stEmail}
+                    onChange={(e) => setStEmail(e.target.value)}
+                    placeholder={t.auth.emailPlaceholder}
+                    className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.phoneOptional}
                 </label>
                 <input
                   type="text"
-                  required
                   maxLength={BLUEPRINT_LIMITS.PHONE_MAX}
                   value={stPhone}
                   onChange={(e) => setStPhone(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                  placeholder="+992 ..."
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                 />
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Гурӯҳ
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.groupLabel}
                 </label>
                 <select
                   required
                   value={stGroupId}
                   onChange={(e) => setStGroupId(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 >
                   {groups.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -1470,49 +2544,26 @@ export function AdminPanel({
                   ))}
                 </select>
               </div>
+
               {!editingStudent && (
-                <>
-                  <div className="space-y-1.5">
-                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      Рамзи муваққатӣ
-                    </label>
-                    <input
-                      type="text"
-                      required={!stUidInput.trim()}
-                      minLength={stUidInput.trim() ? undefined : 6}
-                      value={stPassword}
-                      onChange={(e) => setStPassword(e.target.value)}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      Firebase UID (ихтиёрӣ)
-                    </label>
-                    <input
-                      type="text"
-                      value={stUidInput}
-                      onChange={(e) => setStUidInput(e.target.value)}
-                      placeholder="Агар дар Firebase Console сохта шуда бошад"
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                </>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">{t.admin.emailAutoNote}</p>
               )}
+
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={savingStudent}
                   onClick={() => setStudentModalOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Бекор кардан
+                  {t.common.cancel}
                 </button>
                 <button
                   type="submit"
                   disabled={savingStudent}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60 whitespace-nowrap"
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60"
                 >
-                  {savingStudent ? 'Сабт...' : 'Сабт кардан'}
+                  {savingStudent ? t.admin.saving : t.admin.saveBtn}
                 </button>
               </div>
             </form>
@@ -1526,20 +2577,29 @@ export function AdminPanel({
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between gap-4">
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                {editingTeacher ? 'Таҳрири омӯзгор' : 'Иловаи омӯзгори нав'}
+                {editingTeacher ? t.admin.editTeacherTitle : t.admin.addTeacherTitle}
               </h3>
               <button
                 type="button"
+                disabled={savingTeacher}
                 onClick={() => setTeacherModalOpen(false)}
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600"
+                aria-label={t.common.close}
+                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleSaveTeacher} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Ному насаб
+              {teacherModalError && (
+                <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <span>{teacherModalError}</span>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.fullName}
                 </label>
                 <input
                   type="text"
@@ -1547,39 +2607,43 @@ export function AdminPanel({
                   maxLength={BLUEPRINT_LIMITS.NAME_MAX}
                   value={trFullName}
                   onChange={(e) => setTrFullName(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Почтаи электронӣ
-                </label>
-                <input
-                  type="email"
-                  required
-                  disabled={!!editingTeacher}
-                  maxLength={BLUEPRINT_LIMITS.EMAIL_MAX}
-                  value={trEmail}
-                  onChange={(e) => setTrEmail(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 disabled:opacity-60 text-sm text-slate-900 dark:text-slate-100"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Телефон
+
+              {!editingTeacher && (
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {t.admin.emailOptionalHint}
+                  </label>
+                  <input
+                    type="email"
+                    maxLength={BLUEPRINT_LIMITS.EMAIL_MAX}
+                    value={trEmail}
+                    onChange={(e) => setTrEmail(e.target.value)}
+                    placeholder={t.auth.emailPlaceholder}
+                    className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.phoneOptional}
                 </label>
                 <input
                   type="text"
-                  required
                   maxLength={BLUEPRINT_LIMITS.PHONE_MAX}
                   value={trPhone}
                   onChange={(e) => setTrPhone(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
+                  placeholder="+992 ..."
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
                 />
               </div>
+
               <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Курсҳо
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.coursesLabel}
                 </label>
                 <div className="flex flex-wrap gap-2">
                   {coursesList.map((c) => {
@@ -1589,7 +2653,7 @@ export function AdminPanel({
                         key={c}
                         type="button"
                         onClick={() => toggleTeacherCourse(c)}
-                        className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                        className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                           selected
                             ? 'bg-[#0943FF] border-[#0943FF] text-white'
                             : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
@@ -1601,49 +2665,26 @@ export function AdminPanel({
                   })}
                 </div>
               </div>
+
               {!editingTeacher && (
-                <>
-                  <div className="space-y-1.5">
-                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      Рамзи муваққатӣ
-                    </label>
-                    <input
-                      type="text"
-                      required={!trUidInput.trim()}
-                      minLength={trUidInput.trim() ? undefined : 6}
-                      value={trPassword}
-                      onChange={(e) => setTrPassword(e.target.value)}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      Firebase UID (ихтиёрӣ)
-                    </label>
-                    <input
-                      type="text"
-                      value={trUidInput}
-                      onChange={(e) => setTrUidInput(e.target.value)}
-                      placeholder="Агар дар Firebase Console сохта шуда бошад"
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono-tabular text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                </>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">{t.admin.emailAutoNote}</p>
               )}
+
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={savingTeacher}
                   onClick={() => setTeacherModalOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Бекор кардан
+                  {t.common.cancel}
                 </button>
                 <button
                   type="submit"
                   disabled={savingTeacher}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60 whitespace-nowrap"
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60"
                 >
-                  {savingTeacher ? 'Сабт...' : 'Сабт кардан'}
+                  {savingTeacher ? t.admin.saving : t.admin.saveBtn}
                 </button>
               </div>
             </form>
@@ -1657,20 +2698,29 @@ export function AdminPanel({
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-5">
             <div className="flex items-center justify-between gap-4">
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                {editingGroup ? 'Таҳрири гурӯҳ' : 'Эҷоди гурӯҳи нав'}
+                {editingGroup ? t.admin.editGroupTitle : t.admin.addGroupTitle}
               </h3>
               <button
                 type="button"
+                disabled={savingGroup}
                 onClick={() => setGroupModalOpen(false)}
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600"
+                aria-label={t.common.close}
+                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleSaveGroup} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Номи гурӯҳ
+              {groupModalError && (
+                <div className="p-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <span>{groupModalError}</span>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.groupLabel}
                 </label>
                 <input
                   type="text"
@@ -1679,66 +2729,68 @@ export function AdminPanel({
                   value={grName}
                   onChange={(e) => setGrName(e.target.value)}
                   placeholder="English Intermediate B1"
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Курс
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.courseLabel}
                 </label>
                 <select
                   value={grCourse}
                   onChange={(e) => setGrCourse(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 >
                   {coursesList.map((c) => (
                     <option key={c} value={c}>{c}</option>
                   ))}
                 </select>
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Омӯзгор
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.teacherLabel}
                 </label>
                 <select
                   required
                   value={grTeacherId}
                   onChange={(e) => setGrTeacherId(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 >
-                  {teachers.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.fullName} ({t.courses.join(', ')})
+                  {teachers.map((tr) => (
+                    <option key={tr.id} value={tr.id}>
+                      {tr.fullName} ({tr.courses.join(', ')})
                     </option>
                   ))}
                 </select>
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  Ҷадвали дарсҳо
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {t.admin.scheduleLabel}
                 </label>
                 <input
                   type="text"
                   maxLength={BLUEPRINT_LIMITS.SCHEDULE_MAX}
                   value={grSchedule}
                   onChange={(e) => setGrSchedule(e.target.value)}
-                  className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                  placeholder={t.admin.schedulePlaceholder}
+                  className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={savingGroup}
                   onClick={() => setGroupModalOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Бекор кардан
+                  {t.common.cancel}
                 </button>
                 <button
                   type="submit"
                   disabled={savingGroup}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60 whitespace-nowrap"
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] text-white text-sm font-semibold disabled:opacity-60"
                 >
-                  {savingGroup ? 'Сабт...' : 'Сабт кардан'}
+                  {savingGroup ? t.admin.saving : t.admin.saveBtn}
                 </button>
               </div>
             </form>
@@ -1746,34 +2798,28 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* Confirm Delete Modal */}
-      {deleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              Тасдиқи ҳазф
-            </h3>
-            <p className="text-sm text-slate-600 dark:text-slate-400">
-              Оё шумо мутмаин ҳастед, ки мехоҳед «{deleteConfirm.label}»-ро ҳазф кунед?
-            </p>
-            <div className="flex justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setDeleteConfirm(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
-              >
-                Не, бекор кун
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDelete}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold"
-              >
-                Бале, ҳазф шавад
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* One-time Temp Password Modal */}
+      {tempPwdModal && (
+        <TempPasswordModal
+          isOpen={true}
+          fullName={tempPwdModal.fullName}
+          email={tempPwdModal.email}
+          tempPassword={tempPwdModal.tempPassword}
+          onClose={() => setTempPwdModal(null)}
+        />
+      )}
+
+      {/* Confirm Soft-Delete Modal */}
+      {archiveConfirm && (
+        <ConfirmArchiveModal
+          isOpen={true}
+          title={t.admin.deleteConfirmTitle}
+          description={t.admin.deleteConfirmObjectDesc}
+          entityName={archiveConfirm.label}
+          busy={archivingBusy}
+          onCancel={() => setArchiveConfirm(null)}
+          onConfirm={handleConfirmArchive}
+        />
       )}
     </div>
   );

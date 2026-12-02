@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable';
 import notoRegularUrl from '../assets/fonts/NotoSans-Regular.ttf?url';
 import notoBoldUrl from '../assets/fonts/NotoSans-Bold.ttf?url';
 import { ATTENDANCE_LABELS_TG } from '../types';
+import { getLocalDateString, toSafeDownloadFileName } from './date';
 
 export interface StudentPdfTestRow {
   testTitle: string;
@@ -24,7 +25,7 @@ export interface GroupReportExportRow {
   studentId: string;
   fullName: string;
   averageGrade: number | null;
-  attendancePct: number;
+  attendancePct: number | null;
   lastTestScoreLabel: string;
   lastTestPct: number | null;
   lessonsCount: number;
@@ -56,7 +57,7 @@ export interface CourseComparisonExportRow {
   teacherName: string;
   studentCount: number;
   averageGrade: number | null;
-  attendancePct: number;
+  attendancePct: number | null;
   averageTestPct: number | null;
 }
 
@@ -129,25 +130,45 @@ async function getHamkorPdfLogoDataUrl(): Promise<string> {
   });
 }
 
+async function resolvePdfLogoInfo(centerLogoUrl?: string): Promise<{ dataUrl: string; format: 'PNG' | 'JPEG'; aspect: number }> {
+  if (centerLogoUrl && centerLogoUrl.startsWith('data:image/')) {
+    const format: 'PNG' | 'JPEG' = centerLogoUrl.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
+    const aspect = await new Promise<number>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve(Math.min(3.5, Math.max(0.5, img.naturalWidth / img.naturalHeight)));
+        } else {
+          resolve(1);
+        }
+      };
+      img.onerror = () => resolve(1);
+      img.src = centerLogoUrl;
+    });
+    return { dataUrl: centerLogoUrl, format, aspect };
+  }
+  const hamkor = await getHamkorPdfLogoDataUrl();
+  return { dataUrl: hamkor, format: 'PNG', aspect: 814 / 284 };
+}
+
 function addPdfHeader(params: {
   doc: jsPDF;
-  logoDataUrl: string;
+  logoInfo: { dataUrl: string; format: 'PNG' | 'JPEG'; aspect: number };
   centerName: string;
   reportTitle: string;
   subtitleLines: string[];
 }): number {
-  const { doc, logoDataUrl, centerName, reportTitle, subtitleLines } = params;
+  const { doc, logoInfo, centerName, reportTitle, subtitleLines } = params;
   const pageW = doc.internal.pageSize.getWidth();
   const marginX = 14;
 
-  // Preserve exact 814:284 horizontal logo aspect ratio on white PDF header
   const logoH = 9.5;
-  const logoW = logoH * (814 / 284);
-  if (logoDataUrl) {
-    doc.addImage(logoDataUrl, 'PNG', marginX, 12.5, logoW, logoH);
+  const logoW = logoH * logoInfo.aspect;
+  if (logoInfo.dataUrl) {
+    doc.addImage(logoInfo.dataUrl, logoInfo.format, marginX, 12.5, logoW, logoH);
   }
 
-  const textX = logoDataUrl ? marginX + logoW + 5 : marginX;
+  const textX = logoInfo.dataUrl ? marginX + logoW + 5 : marginX;
   doc.setFont('NotoSans', 'bold');
   doc.setFontSize(12.5);
   doc.setTextColor(15, 23, 42);
@@ -158,7 +179,7 @@ function addPdfHeader(params: {
   doc.setTextColor(9, 67, 255);
   doc.text(reportTitle, textX, 22.8);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalDateString();
   doc.setFont('NotoSans', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(100, 116, 139);
@@ -194,21 +215,23 @@ function addPdfFooters(doc: jsPDF, centerName: string): void {
 }
 
 function sanitizeFileName(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'report';
+  return toSafeDownloadFileName(raw, 'report');
 }
 
 export async function exportStudentReportToPdf(params: {
   centerName: string;
+  centerLogoUrl?: string;
   studentName: string;
   groupName: string;
   course: string;
   averageGrade: number | null;
-  attendancePct: number;
+  attendancePct: number | null;
   testRows: StudentPdfTestRow[];
   lessonRows: StudentPdfLessonRow[];
 }): Promise<void> {
   const {
     centerName,
+    centerLogoUrl,
     studentName,
     groupName,
     course,
@@ -219,19 +242,19 @@ export async function exportStudentReportToPdf(params: {
   } = params;
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const [, logoDataUrl] = await Promise.all([
+  const [, logoInfo] = await Promise.all([
     ensureUnicodeFonts(doc),
-    getHamkorPdfLogoDataUrl(),
+    resolvePdfLogoInfo(centerLogoUrl),
   ]);
 
   let y = addPdfHeader({
     doc,
-    logoDataUrl,
+    logoInfo,
     centerName,
     reportTitle: 'Ҳисоботи инфиродии донишҷӯ',
     subtitleLines: [
       `Донишҷӯ: ${studentName}  ·  Гурӯҳ: ${groupName}  ·  Курс: ${course}`,
-      `Баҳои миёна: ${averageGrade !== null ? `${averageGrade}/100` : '—'}  ·  Давомот: ${attendancePct}%  ·  Тестҳои супоридашуда: ${testRows.length}`,
+      `Баҳои миёна: ${averageGrade !== null ? `${averageGrade}/100` : '—'}  ·  Давомот: ${attendancePct !== null ? `${attendancePct}%` : '—'}  ·  Тестҳои супоридашуда: ${testRows.length}`,
     ],
   });
 
@@ -304,23 +327,24 @@ export async function exportStudentReportToPdf(params: {
 
 export async function exportGroupReportToPdf(params: {
   centerName: string;
+  centerLogoUrl?: string;
   groupName: string;
   course: string;
   teacherName: string;
   monthLabel: string;
   rows: GroupReportExportRow[];
 }): Promise<void> {
-  const { centerName, groupName, course, teacherName, monthLabel, rows } = params;
+  const { centerName, centerLogoUrl, groupName, course, teacherName, monthLabel, rows } = params;
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const [, logoDataUrl] = await Promise.all([
+  const [, logoInfo] = await Promise.all([
     ensureUnicodeFonts(doc),
-    getHamkorPdfLogoDataUrl(),
+    resolvePdfLogoInfo(centerLogoUrl),
   ]);
 
   const y = addPdfHeader({
     doc,
-    logoDataUrl,
+    logoInfo,
     centerName,
     reportTitle: 'Ҳисоботи гурӯҳ',
     subtitleLines: [
@@ -338,7 +362,7 @@ export async function exportGroupReportToPdf(params: {
             String(i + 1),
             r.fullName,
             String(r.lessonsCount),
-            `${r.attendancePct}%`,
+            r.attendancePct !== null ? `${r.attendancePct}%` : '—',
             r.averageGrade !== null ? `${r.averageGrade}/100` : '—',
             r.lastTestScoreLabel,
           ])
@@ -360,23 +384,24 @@ export async function exportGroupReportToPdf(params: {
 
 export async function exportTestReportToPdf(params: {
   centerName: string;
+  centerLogoUrl?: string;
   testTitle: string;
   course: string;
   groupName: string;
   averagePct: number;
   rows: TestReportExportRow[];
 }): Promise<void> {
-  const { centerName, testTitle, course, groupName, averagePct, rows } = params;
+  const { centerName, centerLogoUrl, testTitle, course, groupName, averagePct, rows } = params;
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const [, logoDataUrl] = await Promise.all([
+  const [, logoInfo] = await Promise.all([
     ensureUnicodeFonts(doc),
-    getHamkorPdfLogoDataUrl(),
+    resolvePdfLogoInfo(centerLogoUrl),
   ]);
 
   let y = addPdfHeader({
     doc,
-    logoDataUrl,
+    logoInfo,
     centerName,
     reportTitle: 'Ҳисоботи тест ва хатоҳои донишҷӯён',
     subtitleLines: [
@@ -450,20 +475,21 @@ export async function exportTestReportToPdf(params: {
 
 export async function exportCourseReportToPdf(params: {
   centerName: string;
+  centerLogoUrl?: string;
   courseLabel: string;
   rows: CourseComparisonExportRow[];
 }): Promise<void> {
-  const { centerName, courseLabel, rows } = params;
+  const { centerName, centerLogoUrl, courseLabel, rows } = params;
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const [, logoDataUrl] = await Promise.all([
+  const [, logoInfo] = await Promise.all([
     ensureUnicodeFonts(doc),
-    getHamkorPdfLogoDataUrl(),
+    resolvePdfLogoInfo(centerLogoUrl),
   ]);
 
   const y = addPdfHeader({
     doc,
-    logoDataUrl,
+    logoInfo,
     centerName,
     reportTitle: 'Ҳисоботи муқоисавии курсҳо ва гурӯҳҳо',
     subtitleLines: [
@@ -483,7 +509,7 @@ export async function exportCourseReportToPdf(params: {
             r.teacherName,
             String(r.studentCount),
             r.averageGrade !== null ? `${r.averageGrade}/100` : '—',
-            `${r.attendancePct}%`,
+            r.attendancePct !== null ? `${r.attendancePct}%` : '—',
             r.averageTestPct !== null ? `${r.averageTestPct}%` : '—',
           ])
         : [['—', 'Гурӯҳҳо ёфт нашуданд', '', '', '', '', '', '']],
@@ -501,3 +527,66 @@ export async function exportCourseReportToPdf(params: {
   addPdfFooters(doc, centerName);
   doc.save(`course_report_${sanitizeFileName(courseLabel)}.pdf`);
 }
+
+export async function exportSuperAiReportToPdf(params: {
+  title: string;
+  subtitleLines?: string[];
+  summaryCards?: Array<{ label: string; value: string; hint?: string }>;
+  columns: string[];
+  rows: string[][];
+}): Promise<void> {
+  const { title, subtitleLines = [], summaryCards = [], columns, rows } = params;
+
+  const orientation = columns.length > 6 ? 'landscape' : 'portrait';
+  const doc = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+  const [, logoInfo] = await Promise.all([
+    ensureUnicodeFonts(doc),
+    resolvePdfLogoInfo(),
+  ]);
+
+  let y = addPdfHeader({
+    doc,
+    logoInfo,
+    centerName: 'HAMKOR SUPER AI',
+    reportTitle: title,
+    subtitleLines: subtitleLines.length > 0 ? subtitleLines : [`Ҳисоботи таҳлилии платформа · ${rows.length} сатр`],
+  });
+
+  if (summaryCards.length > 0) {
+    autoTable(doc, {
+      startY: y,
+      head: [['Нишондиҳанда', 'Қимат', 'Шарҳ']],
+      body: summaryCards.map((c) => [c.label, c.value, c.hint || '—']),
+      styles: { font: 'NotoSans', fontSize: 8.5, cellPadding: 2.3 },
+      headStyles: {
+        font: 'NotoSans',
+        fontStyle: 'bold',
+        fillColor: [9, 67, 255],
+        textColor: 255,
+      },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      margin: { left: 14, right: 14 },
+    });
+    const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 16;
+    y = lastY + 8;
+  }
+
+  autoTable(doc, {
+    startY: y,
+    head: [columns],
+    body: rows.length > 0 ? rows : [columns.map((_, idx) => (idx === 0 ? 'Маълумот нест' : ''))],
+    styles: { font: 'NotoSans', fontSize: 8, cellPadding: 2.4 },
+    headStyles: {
+      font: 'NotoSans',
+      fontStyle: 'bold',
+      fillColor: [1, 50, 171],
+      textColor: 255,
+    },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    margin: { left: 14, right: 14 },
+  });
+
+  addPdfFooters(doc, 'HAMKOR Platform · Super Admin');
+  doc.save(`hamkor_super_ai_${sanitizeFileName(title)}_${getLocalDateString()}.pdf`);
+}
+

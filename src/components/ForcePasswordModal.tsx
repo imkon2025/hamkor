@@ -2,9 +2,11 @@ import React, { useState } from 'react';
 import { updatePassword, signOut } from 'firebase/auth';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { Eye, EyeOff, LogOut, AlertCircle } from 'lucide-react';
-import { auth, db, OperationType, handleFirestoreError } from '../firebase';
+import { auth, db, buildFirestoreErrorInfo, OperationType } from '../firebase';
+import { useTranslation } from '../i18n/LanguageContext';
 import { UserAccount } from '../types';
 import { HamkorLogo } from './HamkorLogo';
+import { LanguageSwitcher } from './LanguageSwitcher';
 
 interface ForcePasswordModalProps {
   userAccount: UserAccount;
@@ -12,6 +14,7 @@ interface ForcePasswordModalProps {
 }
 
 export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordModalProps) {
+  const { t } = useTranslation();
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -22,16 +25,16 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
     e.preventDefault();
     setErrorMsg(null);
 
-    if (newPassword.length < 6) {
-      setErrorMsg('Рамзи нав бояд на камтар аз 6 аломат бошад.');
+    if (newPassword.length < 8) {
+      setErrorMsg(t.forcePassword.errMinLength);
       return;
     }
     if (newPassword !== confirmPassword) {
-      setErrorMsg('Рамзҳо бо ҳам мувофиқ нестанд.');
+      setErrorMsg(t.forcePassword.errMismatch);
       return;
     }
     if (!auth.currentUser) {
-      setErrorMsg('Сессияи корбар ёфт нашуд. Лутфан дубора ворид шавед.');
+      setErrorMsg(t.forcePassword.errNoSession);
       return;
     }
 
@@ -44,7 +47,10 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `users/${userAccount.uid}`);
+        const info = buildFirestoreErrorInfo(err, OperationType.UPDATE, `users/${userAccount.uid}`);
+        console.error('ForcePassword Firestore update error:', JSON.stringify(info));
+        setErrorMsg(t.forcePassword.errGeneric);
+        return;
       }
       onCompleted();
     } catch (err: unknown) {
@@ -53,13 +59,11 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
           ? String((err as { code: unknown }).code)
           : '';
       if (code === 'auth/requires-recent-login') {
-        setErrorMsg(
-          'Барои тағйири рамз, лутфан аз низом баромада, дубора бо рамзи муваққатӣ ворид шавед.'
-        );
+        setErrorMsg(t.forcePassword.errRecentLogin);
       } else if (code === 'auth/weak-password') {
-        setErrorMsg('Рамз хеле содда аст. Рамзи мустаҳкамтар интихоб кунед.');
+        setErrorMsg(t.forcePassword.errWeak);
       } else {
-        setErrorMsg('Тағйири рамз муяссар нашуд. Лутфан дубора кӯшиш кунед.');
+        setErrorMsg(t.forcePassword.errGeneric);
       }
     } finally {
       setLoading(false);
@@ -71,22 +75,29 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
       <div className="w-full max-w-md bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6">
         <div className="flex items-center justify-between gap-4">
           <HamkorLogo variant="auto" className="h-7" alt="HAMKOR" />
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Баромадан
-          </button>
+          <div className="flex items-center gap-2">
+            <LanguageSwitcher />
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              {t.common.logout}
+            </button>
+          </div>
         </div>
 
         <div className="space-y-1.5">
           <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-            Тағйири ҳатмии рамз
+            {t.forcePassword.title}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-            Салом, <span className="font-semibold text-slate-800 dark:text-slate-200">{userAccount.fullName}</span>. Барои амнияти ҳисоб дар воридшавии аввал рамзи нави шахсӣ таъин намоед.
+            {t.forcePassword.greeting}{' '}
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              {userAccount.fullName}
+            </span>
+            . {t.forcePassword.desc}
           </p>
         </div>
 
@@ -103,7 +114,7 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
               htmlFor="new-password"
               className="block text-sm font-medium text-slate-700 dark:text-slate-300"
             >
-              Рамзи нави убур
+              {t.forcePassword.newPassword}
             </label>
             <div className="relative">
               <input
@@ -111,13 +122,13 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
                 type={showPass ? 'text' : 'password'}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Ҳадди ақал 6 аломат"
+                placeholder={t.forcePassword.minLengthHint}
                 className="w-full min-h-[44px] pl-4 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
               />
               <button
                 type="button"
                 onClick={() => setShowPass((p) => !p)}
-                aria-label={showPass ? 'Пинҳон кардан' : 'Дидан'}
+                aria-label={showPass ? t.auth.hidePassword : t.auth.showPassword}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
               >
                 {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -130,14 +141,14 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
               htmlFor="confirm-password"
               className="block text-sm font-medium text-slate-700 dark:text-slate-300"
             >
-              Тасдиқи рамзи нав
+              {t.forcePassword.confirmPassword}
             </label>
             <input
               id="confirm-password"
               type={showPass ? 'text' : 'password'}
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Рамзро дубора ворид кунед"
+              placeholder={t.forcePassword.confirmPlaceholder}
               className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0943FF]"
             />
           </div>
@@ -147,7 +158,7 @@ export function ForcePasswordModal({ userAccount, onCompleted }: ForcePasswordMo
             disabled={loading}
             className="w-full min-h-[46px] px-5 py-2.5 rounded-xl bg-[#0943FF] hover:bg-[#0132AB] disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap"
           >
-            {loading ? 'Сабт шуда истодааст...' : 'Сабти рамзи нав ва воридшавӣ'}
+            {loading ? t.forcePassword.saving : t.forcePassword.submit}
           </button>
         </form>
       </div>

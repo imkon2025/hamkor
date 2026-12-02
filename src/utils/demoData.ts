@@ -23,6 +23,7 @@ import {
   TestQuestion,
   AnswerKeyItem,
 } from '../types';
+import { getLocalDateString } from './date';
 
 export const DEMO_CENTER_ID = 'cambridge_academy';
 export const DEMO_DEFAULT_PASSWORD = 'Cambridge2026!';
@@ -496,7 +497,7 @@ function getLast5LessonDates(): string[] {
   return offsets.map((daysAgo) => {
     const d = new Date(now);
     d.setDate(now.getDate() - daysAgo);
-    return d.toISOString().slice(0, 10);
+    return getLocalDateString(d);
   });
 }
 
@@ -928,6 +929,8 @@ export async function seedCambridgeDemoData(currentUserUid: string): Promise<See
           selectedIndex,
           isCorrect,
           pointsAwarded: isCorrect ? 20 : 0,
+          correctIndex: correctIdx,
+          correctAnswerText: q.options?.[correctIdx] ?? '',
         };
       });
 
